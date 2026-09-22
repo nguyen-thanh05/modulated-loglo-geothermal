@@ -16,6 +16,7 @@ from slurm.launch import MODELS, default_jobs_per_chain, submit_chain
 
 DEFAULT_SEED = 42
 CONFIG_DIR = Path("configs/mse_only")
+EXCLUDED_MODELS = {"modulated_loglo_aux"}
 
 
 def get_config_path(model_key):
@@ -50,6 +51,8 @@ def main():
 
     experiments = []
     for model_key in MODELS:
+        if model_key in EXCLUDED_MODELS:
+            continue
         config = get_config_path(model_key)
         segment_count = (
             args.jobs_per_chain

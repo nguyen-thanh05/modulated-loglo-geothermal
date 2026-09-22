@@ -46,7 +46,7 @@ loss:
 
 logging:
   writer: true
-  wandb_project: "new_lr_scheme"
+  wandb_project: "loss_recipe_study"
   wandb_entity: null
   watch_model: false
   log_scalar_every: 10

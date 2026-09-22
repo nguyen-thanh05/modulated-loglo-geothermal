@@ -14,7 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 from slurm.launch import submit_chain
 
 
-SEED = 42
+DEFAULT_SEED = 42
 JOBS_PER_CHAIN = 4
 CONFIGS = (
     "configs/loss_ablation/modulated_loglo_no_h1.yml",
@@ -26,6 +26,12 @@ CONFIGS = (
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Training seed for every ablation (default: {DEFAULT_SEED})",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -45,7 +51,7 @@ def main():
     mode = "Dry run" if args.dry_run else "Submitting"
     print(
         f"{mode}: {len(CONFIGS)} loss ablations x "
-        f"{JOBS_PER_CHAIN} segments = {total_jobs} jobs (seed {SEED})\n"
+        f"{JOBS_PER_CHAIN} segments = {total_jobs} jobs (seed {args.seed})\n"
     )
 
     all_job_ids = []
@@ -53,13 +59,13 @@ def main():
         experiment = Path(config).stem
         job_ids = submit_chain(
             config,
-            SEED,
+            args.seed,
             JOBS_PER_CHAIN,
             dry_run=args.dry_run,
         )
         all_job_ids.extend(job_ids)
 
-        print(f"{experiment} / seed{SEED}:")
+        print(f"{experiment} / seed{args.seed}:")
         for index, job_id in enumerate(job_ids):
             dependency = f" (depends on {job_ids[index - 1]})" if index else ""
             print(f"  Segment {index + 1}: {job_id}{dependency}")
