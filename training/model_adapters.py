@@ -1,5 +1,7 @@
 import torch
 
+from util.five_year_schema import SURFACE_MODEL
+
 
 class SingleTensorAdapter:
     """Concatenate state, static fields, rate, and well mask into one tensor."""
@@ -36,7 +38,7 @@ def split_model_output(output):
 
 
 def create_adapter(model_type):
-    if model_type in ('modulated_loglo', 'modulated_loglo_aux'):
+    if model_type in ('modulated_loglo', 'modulated_loglo_aux', SURFACE_MODEL):
         return DualTensorAdapter()
     if model_type in ('unet3d', 'fno', 'ufno', 'vanilla_loglo'):
         return SingleTensorAdapter()

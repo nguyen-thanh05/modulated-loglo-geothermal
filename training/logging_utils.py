@@ -3,8 +3,10 @@ import torch
 import wandb
 
 from training.constants import CHANNEL_NAMES, WELL_COORDS
+from training.loss_computation import surface_mse_totals
 from training.model_adapters import split_model_output
 from training.physics import compute_mean_pressure_loss
+from util.five_year_schema import PACK_FORMAT
 
 
 class TrainingLogger:
@@ -43,7 +45,7 @@ class TrainingLogger:
 
     def log_training_scalars(self, *, one_step_loss, loss_l2_rel,
                              total_loss, loss_pf, k, lr, global_step):
-        wandb.log({
+        values = {
             'Loss/MSE': one_step_loss.loss_mse.item(),
             'Loss/H1': one_step_loss.loss_h1.item(),
             'Loss/MeanPressure': one_step_loss.loss_mean_pressure.item(),
@@ -52,17 +54,28 @@ class TrainingLogger:
             'Loss/Spectral_Low': one_step_loss.spectral_bands[0].item(),
             'Loss/Spectral_Mid': one_step_loss.spectral_bands[1].item(),
             'Loss/Spectral_High': one_step_loss.spectral_bands[2].item(),
-            'Loss/Aux': one_step_loss.loss_aux.item(),
-            'Loss/Aux_BHP': one_step_loss.loss_aux_bhp.item(),
-            'Loss/Aux_Energy': one_step_loss.loss_aux_energy.item(),
             'Loss/Total': total_loss.item(),
             'Loss/Pushforward': loss_pf.item(),
             'Training/k': k,
             'Training/lr': lr,
-        }, step=global_step)
+        }
+        if one_step_loss.loss_aux_surface_temperature is not None:
+            values['Loss/Aux'] = one_step_loss.loss_aux.item()
+            values['Loss/Aux_BHP'] = one_step_loss.loss_aux_bhp.item()
+            values['Loss/Aux_SurfaceTemperature'] = one_step_loss.loss_aux_surface_temperature.item()
+            values['Loss/Aux_SurfaceEnthalpy'] = one_step_loss.loss_aux_surface_enthalpy.item()
+        elif self.cfg.data.format != PACK_FORMAT:
+            values['Loss/Aux'] = one_step_loss.loss_aux.item()
+            values['Loss/Aux_BHP'] = one_step_loss.loss_aux_bhp.item()
+            values['Loss/Aux_Energy'] = one_step_loss.loss_aux_energy.item()
+        wandb.log(values, step=global_step)
 
     def run_validation(self, *, model, test_loader, adapter,
                        loss_computer, device, global_step):
+        if self.cfg.data.format == PACK_FORMAT:
+            values = validate_five_year(model, test_loader, adapter, loss_computer, device)
+            wandb.log(values, step=global_step)
+            return
         model.eval()
         with torch.no_grad():
             _, _, _, val_y_t, val_y_tp1, val_act_t, val_static, _, val_aux_tp1 = next(
@@ -146,3 +159,31 @@ class TrainingLogger:
             wandb.finish()
         else:
             wandb.finish(exit_code=exit_code)
+
+
+@torch.no_grad()
+def validate_five_year(model, loader, adapter, loss_computer, device):
+    model.eval()
+    field_total = torch.zeros(4, device=device)
+    aux_total = torch.zeros(3, device=device)
+    aux_count = torch.zeros(3, device=device)
+    samples = 0
+    for batch in loader:
+        state, target, action, static, aux_target = (tensor.to(device) for tensor in batch)
+        field, aux = split_model_output(adapter.forward(model, adapter.build_model_input(state, action, static)))
+        losses = torch.stack((loss_computer.mse_fn(field, target),
+                              loss_computer.calculate_weighted_h1_loss(field, target),
+                              compute_mean_pressure_loss(field, target),
+                              loss_computer.l2_relative(field, target)))
+        field_total += losses * len(state)
+        samples += len(state)
+        if aux is not None:
+            totals, counts = surface_mse_totals(aux, aux_target, action)
+            aux_total += totals
+            aux_count += counts
+    result = dict(zip(('MSE', 'H1', 'MeanPressure', 'L2_Rel'), (field_total / samples).tolist()))
+    if loss_computer.surface_aux:
+        components = aux_total / aux_count.clamp_min(1)
+        result.update(zip(('Aux_BHP', 'Aux_SurfaceTemperature', 'Aux_SurfaceEnthalpy'), components.tolist()))
+        result['Aux'] = components.mean().item()
+    return {f'Val_Loss/{name}': value for name, value in result.items()}

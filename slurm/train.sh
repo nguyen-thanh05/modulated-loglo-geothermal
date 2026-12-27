@@ -56,4 +56,4 @@ source /home/thanh2/projects/def-juliana2/thanh2/.torch/bin/activate
 echo "Repo: $REPO_ROOT"
 echo "Config: $CONFIG | Seed: $SEED | Job: $SLURM_JOB_ID"
 
-python training/train.py --config "$CONFIG" --seed "$SEED"
+python -u training/train.py --config "$CONFIG" --seed "$SEED" "$@"

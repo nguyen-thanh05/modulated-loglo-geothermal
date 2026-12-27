@@ -1,14 +1,18 @@
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.nn as nn
 
 from losses import H1Loss, LpLoss
+from training.constants import N_PRODUCER_WELLS
+from training.five_year_dataset import producer_flow
 from training.physics import (
     compute_mbe_loss, compute_mean_pressure_loss, extract_physical_porosity,
     radial_binned_spectral_loss,
 )
 from training.utils import build_action_for_mbe
+from util.five_year_schema import WELL_COUNT
 
 
 @dataclass
@@ -23,11 +27,24 @@ class OneStepLoss:
     loss_aux: torch.Tensor
     loss_aux_bhp: torch.Tensor
     loss_aux_energy: torch.Tensor
+    loss_aux_surface_temperature: Optional[torch.Tensor] = None
+    loss_aux_surface_enthalpy: Optional[torch.Tensor] = None
+
+
+def surface_mse_totals(prediction, target, action):
+    residual = prediction - target
+    bhp, temperature, enthalpy = residual.split((WELL_COUNT, N_PRODUCER_WELLS, N_PRODUCER_WELLS), dim=-1)
+    flowing = producer_flow(action)
+    count = flowing.sum().to(residual.dtype)
+    totals = torch.stack((bhp.square().sum(), torch.where(flowing, temperature, 0.).square().sum(),
+                          torch.where(flowing, enthalpy, 0.).square().sum()))
+    return totals, torch.stack((residual.new_tensor(bhp.numel()), count, count))
 
 
 class LossComputer:
-    def __init__(self, loss_config, *, pres_min, pres_max):
+    def __init__(self, loss_config, *, pres_min, pres_max, surface_aux=False):
         self.cfg = loss_config
+        self.surface_aux = surface_aux
         self.pres_min = pres_min
         self.pres_max = pres_max
         self.mse_fn = nn.MSELoss()
@@ -72,6 +89,12 @@ class LossComputer:
             return self.cfg.aux_weight * loss_aux, loss_aux_bhp, loss_aux_energy
         zero = torch.zeros((), device=device, dtype=loss_aux.dtype)
         return zero, loss_aux_bhp, loss_aux_energy
+
+    def _compute_surface_aux(self, prediction, target, action, include_aux):
+        totals, counts = surface_mse_totals(prediction, target, action)
+        components = totals / counts.clamp_min(1)
+        loss = self.cfg.aux_weight * components.mean() if include_aux else totals.new_zeros(())
+        return loss, components
 
     def compute_one_step_loss(
         self, *, predicted_y, y_t, y_tp1, action_t, static,
@@ -118,10 +141,16 @@ class LossComputer:
             loss_spectral = torch.tensor(0.0, device=device)
             spectral_bands = torch.zeros(3, device=device)
 
-        if aux_tp1 is None:
-            aux_tp1 = torch.zeros(predicted_y.shape[0], 16, device=device)
-        loss_aux, loss_aux_bhp, loss_aux_energy = self.compute_aux_components(
-            predicted_aux, aux_tp1, include_aux=include_aux)
+        surface_temperature = surface_enthalpy = None
+        if self.surface_aux:
+            loss_aux, components = self._compute_surface_aux(predicted_aux, aux_tp1, action_t, include_aux)
+            loss_aux_bhp, surface_temperature, surface_enthalpy = components.unbind()
+            loss_aux_energy = loss_aux.new_zeros(())
+        else:
+            if aux_tp1 is None:
+                aux_tp1 = torch.zeros(predicted_y.shape[0], 16, device=device)
+            loss_aux, loss_aux_bhp, loss_aux_energy = self.compute_aux_components(
+                predicted_aux, aux_tp1, include_aux=include_aux)
         loss = loss + loss_aux
 
         return OneStepLoss(
@@ -135,6 +164,8 @@ class LossComputer:
             loss_aux=loss_aux,
             loss_aux_bhp=loss_aux_bhp,
             loss_aux_energy=loss_aux_energy,
+            loss_aux_surface_temperature=surface_temperature,
+            loss_aux_surface_enthalpy=surface_enthalpy,
         )
 
     def compute_pushforward_loss(
@@ -166,8 +197,11 @@ class LossComputer:
                 pred_pf, target_pf, iLow=cfg.spectral_iLow, iHigh=cfg.spectral_iHigh)
             loss_pf = loss_pf + cfg.spectral_weight * loss_pf_spec
         if predicted_aux is not None and aux_target is not None:
-            loss_aux, _, _ = self.compute_aux_components(
-                predicted_aux, aux_target, include_aux=include_aux)
+            if self.surface_aux:
+                loss_aux, _ = self._compute_surface_aux(predicted_aux, aux_target, action_t, include_aux)
+            else:
+                loss_aux, _, _ = self.compute_aux_components(
+                    predicted_aux, aux_target, include_aux=include_aux)
             loss_pf = loss_pf + loss_aux
 
         return loss_pf

@@ -9,12 +9,12 @@ from training.constants import (
 
 
 class WellAuxHead(nn.Module):
-    """Shared per-well readout for BHP and producer energy rate.
+    """Shared per-well readout for BHP and producer quantities.
 
     Each well is encoded from a 3x3xD patch of (s_t, s_{t+1}, statics),
     mixed by a valid Conv3d, then an MLP. A scalar rate at one z-slice
     and a producer/injector one-hot are concatenated after the conv.
-    Outputs are packed as [BHP x 9 | energy x 7].
+    The legacy head predicts energy rate. The surface head predicts temperature and enthalpy.
     """
 
     PATCH_RADIUS = 1
@@ -27,6 +27,7 @@ class WellAuxHead(nn.Module):
         depth=16,
         hidden=(128, 64),
         rate_z=RATE_SLICE_Z,
+        surface_outputs=False,
     ):
         super().__init__()
         self.state_channels = state_channels
@@ -62,7 +63,7 @@ class WellAuxHead(nn.Module):
         for hidden_dim in hidden:
             layers.extend([nn.Linear(in_dim, hidden_dim), nn.GELU()])
             in_dim = hidden_dim
-        layers.append(nn.Linear(in_dim, 2))
+        layers.append(nn.Linear(in_dim, 3 if surface_outputs else 2))
         self.mlp = nn.Sequential(*layers)
         nn.init.zeros_(self.mlp[-1].weight)
         nn.init.zeros_(self.mlp[-1].bias)
@@ -101,7 +102,7 @@ class WellAuxHead(nn.Module):
             static: (B, 4, D, H, W) porosity and permeability.
             rate: (B, D, H, W) signed well-rate channel.
         Returns:
-            (B, 16) packed [BHP x 9 | energy x 7].
+            (B, 16) for BHP and energy, or (B, 23) for BHP, temperature and enthalpy.
         """
         wx = self.well_indices[:, 0]
         wy = self.well_indices[:, 1]
@@ -131,5 +132,5 @@ class WellAuxHead(nn.Module):
         per_well = torch.cat([mixed, well_rate, well_type], dim=-1)
         well_out = self.mlp(per_well)
         bhp = well_out[:, :, 0]
-        energy = well_out[:, :self.n_producers, 1]
-        return torch.cat([bhp, energy], dim=-1)
+        producer_outputs = well_out[:, :self.n_producers, 1:].unbind(dim=-1)
+        return torch.cat((bhp, *producer_outputs), dim=-1)

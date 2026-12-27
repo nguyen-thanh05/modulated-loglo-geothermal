@@ -1,6 +1,7 @@
 import copy
 import math
 import os
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -9,12 +10,13 @@ from training.checkpointing import CheckpointManager
 from training.config import build_run_config
 from training.constants import WELL_COORDS
 from training.data_setup import build_data_loaders
-from training.logging_utils import TrainingLogger
+from training.logging_utils import TrainingLogger, validate_five_year
 from training.loss_computation import LossComputer
 from training.model_adapters import create_adapter, split_model_output
 from training.model_factory import create_model
 from training.physics import add_adaptive_noise
 from training.utils import get_device, set_seed, update_ema
+from util.five_year_schema import PACK_FORMAT, SURFACE_MODEL
 
 
 class Trainer:
@@ -51,6 +53,7 @@ class Trainer:
             run_config.loss,
             pres_min=self.data.dataset.pres_min,
             pres_max=self.data.dataset.pres_max,
+            surface_aux=model_type == SURFACE_MODEL,
         )
 
         self.optimizer = torch.optim.AdamW(
@@ -148,14 +151,7 @@ class Trainer:
             one_step_loss, loss_l2_rel, loss_pf, k, k_upper = self._train_batch(batch)
             total_loss = one_step_loss.loss + loss_pf
 
-            self.optimizer.zero_grad()
-            total_loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(),
-                max_norm=self.cfg.training.grad_clip_norm)
-            self.optimizer.step()
-            self.scheduler.step()
-            self._maybe_update_ema()
+            self._optimizer_step(total_loss)
 
             self._log_batch(
                 epoch=epoch,
@@ -185,6 +181,51 @@ class Trainer:
                   f"LossH1: {one_step_loss.loss_h1.item():.5f}, "
                   f"LossMeanP: {one_step_loss.loss_mean_pressure.item():.5f}, "
                   f"LossAux: {one_step_loss.loss_aux.item():.5f}")
+
+    def _optimizer_step(self, total_loss):
+        self.optimizer.zero_grad()
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.cfg.training.grad_clip_norm)
+        self.optimizer.step()
+        self.scheduler.step()
+        self._maybe_update_ema()
+
+    def benchmark_epoch(self):
+        """Measure a fresh training epoch with the longest pushforward window."""
+        cfg = self.cfg.training
+        self.global_step = max(cfg.warmup_steps, cfg.aux_start_step,
+                               (cfg.pushforward_k_max - 1) * cfg.pushforward_k_step_interval)
+        self.model.train()
+        print(f'Benchmarking {len(self.data.train_loader)} batches at k={cfg.pushforward_k_max}', flush=True)
+        if self.device.type == 'cuda':
+            torch.cuda.synchronize(self.device)
+        start = perf_counter()
+        for batch in self.data.train_loader:
+            one_step, _, pushforward, _, _ = self._train_batch(batch, pushforward_k=cfg.pushforward_k_max)
+            self._optimizer_step(one_step.loss + pushforward)
+            self.global_step += 1
+        if self.device.type == 'cuda':
+            torch.cuda.synchronize(self.device)
+        seconds = perf_counter() - start
+        print(f'{len(self.data.train_loader)} batches in {seconds:.1f} seconds at k={cfg.pushforward_k_max}')
+
+        budget = 10 * 3600
+        if self.logger.writer and self.cfg.data.format == PACK_FORMAT:
+            start = perf_counter()
+            validate_five_year(self.ema_model, self.data.test_loader, self.adapter,
+                               self.loss_computer, self.device)
+            validation_seconds = perf_counter() - start
+            print(f'Validation pass in {validation_seconds:.1f} seconds')
+            # Reserve one pass for segments starting on a validation epoch.
+            budget -= validation_seconds
+            seconds += validation_seconds / cfg.log_every
+
+        epochs = min(500, cfg.num_epochs, math.floor(budget / seconds))
+        if epochs > 0:
+            print(f'Set training.epochs_per_run to {epochs} for a 10-hour budget '
+                  f'({math.ceil(cfg.num_epochs / epochs)} Slurm segments).')
+        else:
+            print('No segment fits the 10-hour benchmark budget.')
 
     def _has_aux_head(self):
         return hasattr(self.model, 'aux_head')
@@ -228,7 +269,7 @@ class Trainer:
         self._copy_aux_head_to_ema()
         self._aux_enabled = True
 
-    def _train_batch(self, batch):
+    def _train_batch(self, batch, *, pushforward_k=None):
         (
             y_history, action_history, valid_k, y_t, y_tp1, action_t, static,
             _aux_t, aux_tp1,
@@ -242,9 +283,10 @@ class Trainer:
             train_cfg.pushforward_k_max,
             1 + self.global_step // train_cfg.pushforward_k_step_interval,
         )
-        k = np.random.randint(1, k_upper + 1)
+        k = np.random.randint(1, k_upper + 1) if pushforward_k is None else pushforward_k
 
-        self._mask_actions(action_history, action_t)
+        if self.cfg.data.format != PACK_FORMAT:
+            self._mask_actions(action_history, action_t)
 
         y_history = y_history.to(self.device)
         action_history = action_history.to(self.device)

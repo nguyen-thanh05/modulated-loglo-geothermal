@@ -4,6 +4,7 @@ from models.ufno import UFNO3D
 from models.loglo_fno import (
     ModulatedLOGLO_FNO, ModulatedLOGLO_FNO_Aux, VanillaLOGLO_FNO,
 )
+from util.five_year_schema import SURFACE_MODEL
 
 
 def create_model(model_cfg, model_type):
@@ -45,7 +46,7 @@ def create_model(model_cfg, model_type):
             n_blocks=model_cfg['n_blocks'],
             action_channels=model_cfg['action_channels'],
         )
-    if model_type == 'modulated_loglo_aux':
+    if model_type in ('modulated_loglo_aux', SURFACE_MODEL):
         return ModulatedLOGLO_FNO_Aux(
             in_dim=model_cfg['in_dim'],
             out_dim=model_cfg['out_dim'],
@@ -55,6 +56,7 @@ def create_model(model_cfg, model_type):
             n_blocks=model_cfg['n_blocks'],
             action_channels=model_cfg['action_channels'],
             aux_hidden=model_cfg.get('aux_hidden', [128, 64]),
+            surface_outputs=model_type == SURFACE_MODEL,
         )
     if model_type == 'vanilla_loglo':
         return VanillaLOGLO_FNO(

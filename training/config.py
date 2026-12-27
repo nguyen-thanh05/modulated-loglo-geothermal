@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 @dataclass
 class DataConfig:
     path: str
+    format: str = 'legacy'
 
 
 @dataclass
@@ -101,7 +102,7 @@ def build_run_config(cfg, args):
     return RunConfig(
         raw=cfg,
         seed=args.seed,
-        data=DataConfig(path=cfg['data']['path']),
+        data=DataConfig(path=cfg['data']['path'], format=cfg['data'].get('format', 'legacy')),
         model=ModelConfig(raw=cfg['model']),
         training=TrainingConfig(
             batch_size=training_root['batch_size'],

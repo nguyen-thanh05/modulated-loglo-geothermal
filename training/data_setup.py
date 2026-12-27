@@ -7,7 +7,9 @@ from torch.utils.data import DataLoader
 
 from training.constants import TEST_INDEX, TRAIN_INDEX
 from training.dataset import ARDataset
+from training.five_year_dataset import FiveYearDataset, FiveYearValidation
 from training.utils import seed_worker
+from util.five_year_schema import PACK_FORMAT, SURFACE_MODEL
 
 
 @dataclass
@@ -21,6 +23,19 @@ class DataBundle:
 def build_data_loaders(run_config):
     data_path = run_config.data.path
     k_max = run_config.training.pushforward_k_max
+
+    if run_config.data.format == PACK_FORMAT:
+        if run_config.model.type not in ('modulated_loglo', SURFACE_MODEL):
+            raise ValueError(f'{PACK_FORMAT} does not support {run_config.model.type}')
+        dataset = FiveYearDataset(data_path, 'training', k_max=k_max,
+                                  surface_aux=run_config.model.type == SURFACE_MODEL)
+        train_ds = torch.utils.data.Subset(dataset, dataset.train_indices)
+        validation_ds = FiveYearValidation(dataset)
+        print(f'Dataset: {len(train_ds)} training and {len(dataset.validation_indices)} validation '
+              f'trajectories, {dataset.n_timesteps} weekly transitions')
+        return _make_loaders(run_config, dataset, train_ds, validation_ds, validation_fixed=True)
+    if run_config.data.format != 'legacy' or run_config.model.type == SURFACE_MODEL:
+        raise ValueError(f'Unsupported data format {run_config.data.format!r} for {run_config.model.type}')
 
     dataset = ARDataset(
         np.load(os.path.join(data_path, 'all_temp_formation.npy')),
@@ -40,7 +55,10 @@ def build_data_loaders(run_config):
 
     train_ds = torch.utils.data.Subset(dataset, TRAIN_INDEX)
     test_ds = torch.utils.data.Subset(dataset, TEST_INDEX)
+    return _make_loaders(run_config, dataset, train_ds, test_ds, validation_fixed=False)
 
+
+def _make_loaders(run_config, dataset, train_ds, test_ds, *, validation_fixed):
     loader_gen = torch.Generator()
     loader_gen.manual_seed(run_config.seed)
 
@@ -54,8 +72,8 @@ def build_data_loaders(run_config):
     test_loader = DataLoader(
         test_ds,
         batch_size=run_config.training.test_batch_size,
-        shuffle=True,
-        generator=loader_gen,
+        shuffle=not validation_fixed,
+        generator=torch.Generator().manual_seed(42) if validation_fixed else loader_gen,
         worker_init_fn=seed_worker,
     )
 

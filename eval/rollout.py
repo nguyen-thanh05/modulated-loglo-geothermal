@@ -8,6 +8,7 @@ import gc
 import glob
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,8 +29,12 @@ DEFAULT_CONFIG_DIR = REPO_ROOT / "configs"
 DEFAULT_OUTPUT_ROOT = REPO_ROOT / "evaluation_results" / "rollouts"
 DEFAULT_SEEDS = (5, 42, 2026)
 CHANNEL_UNITS_PHYSICAL = ("degC", "degC", "kPa", "kPa")
+# Normalized fields are O(1). Beyond this the rollout has left the physical range
+# and a further FFT step can overflow, so the trajectory is marked diverged.
+DIVERGED_PREDICTION_ABS = 1.0e4
 METRIC_NAMES = (
     "relative_l2",
+    "relative_l2_mean_deducted",
     "rmse_normalized",
     "rmse_physical",
     "absolute_error_max_normalized",
@@ -144,14 +149,19 @@ def load_model(config, checkpoint_path, device, weight_key):
 
 
 def mask_wells(action):
-    for h_index, w_index in WELL_COORDS:
-        action[:, 0:2, h_index, w_index] = 0.0
+    """Zero the well columns of the normalized rate field.
 
-
-def stack_field(dataset, getter, indices, device, *extra):
-    return torch.stack(
-        [getter(index, *extra) for index in indices], dim=0,
-    ).to(device)
+    action is (B, Z, Y, X) or (B, T, Z, Y, X).
+    """
+    if action.ndim == 4:
+        for h_index, w_index in WELL_COORDS:
+            action[:, 0:2, h_index, w_index] = 0.0
+        return
+    if action.ndim == 5:
+        for h_index, w_index in WELL_COORDS:
+            action[:, :, 0:2, h_index, w_index] = 0.0
+        return
+    raise ValueError(f"action must be 4D or 5D, got {tuple(action.shape)}")
 
 
 def physical_scales(dataset, device):
@@ -174,12 +184,31 @@ def compute_metrics(prediction, target, scales):
     relative_l2 = torch.linalg.vector_norm(flat_diff, ord=2, dim=2) / (
         torch.linalg.vector_norm(flat_target, ord=2, dim=2)
     )
+    # Drop each field's own spatial mean, then score the fluctuation.
+    # A uniform bias cancels, so this is the spatial-pattern relative L2.
+    pred_fluctuation = prediction - prediction.mean(dim=(2, 3, 4), keepdim=True)
+    target_fluctuation = target - target.mean(dim=(2, 3, 4), keepdim=True)
+    flat_fluctuation_diff = (pred_fluctuation - target_fluctuation).flatten(start_dim=2)
+    flat_target_fluctuation = target_fluctuation.flatten(start_dim=2)
+    target_fluctuation_norm = torch.linalg.vector_norm(
+        flat_target_fluctuation, ord=2, dim=2,
+    )
+    fluctuation_error_norm = torch.linalg.vector_norm(flat_fluctuation_diff, ord=2, dim=2)
+    # A spatially constant target has no pattern, so the ratio is undefined.
+    relative_l2_mean_deducted = torch.where(
+        target_fluctuation_norm > 0,
+        fluctuation_error_norm / target_fluctuation_norm.clamp_min(
+            torch.finfo(target_fluctuation_norm.dtype).tiny
+        ),
+        torch.full_like(fluctuation_error_norm, float("nan")),
+    )
     rmse_normalized = torch.sqrt(difference.square().mean(dim=(2, 3, 4)))
     abs_error = difference.abs()
     abs_max = abs_error.amax(dim=(2, 3, 4))
     abs_min = abs_error.amin(dim=(2, 3, 4))
     return {
         "relative_l2": relative_l2,
+        "relative_l2_mean_deducted": relative_l2_mean_deducted,
         "rmse_normalized": rmse_normalized,
         "rmse_physical": rmse_normalized * scales,
         "absolute_error_max_normalized": abs_max,
@@ -187,6 +216,50 @@ def compute_metrics(prediction, target, scales):
         "absolute_error_max_physical": abs_max * scales,
         "absolute_error_min_physical": abs_min * scales,
     }
+
+
+def _indexed_tensor(array, indices):
+    return torch.from_numpy(np.array(array[list(indices)], dtype=np.float32, copy=True))
+
+
+def load_rollout_batch(dataset, indices, device):
+    """Normalized states, actions, and static fields for one rollout batch.
+
+    states: (B, T+1, C, Z, Y, X), actions: (B, T, Z, Y, X), static: (B, 4, Z, Y, X).
+    Well cells are masked on the action before the autoregressive loop.
+    """
+    states = torch.stack(
+        [
+            (_indexed_tensor(dataset.temp_formation, indices) - dataset.temp_min)
+            / dataset._temp_range,
+            (_indexed_tensor(dataset.temp_frac, indices) - dataset.temp_min)
+            / dataset._temp_range,
+            (_indexed_tensor(dataset.pres_formation, indices) - dataset.pres_min)
+            / dataset._pres_range,
+            (_indexed_tensor(dataset.pres_frac, indices) - dataset.pres_min)
+            / dataset._pres_range,
+        ],
+        dim=2,
+    )
+    actions = (
+        _indexed_tensor(dataset.action, indices) - dataset.action_min
+    ) / dataset._action_range
+    mask_wells(actions)
+
+    static = torch.stack(
+        [
+            (_indexed_tensor(dataset.por_matrix, indices) - dataset.por_min_matrix)
+            / (dataset.por_max_matrix - dataset.por_min_matrix),
+            (_indexed_tensor(dataset.por_frac, indices) - dataset.por_min_frac)
+            / (dataset.por_max_frac - dataset.por_min_frac),
+            (_indexed_tensor(dataset.perm_matrix, indices) - dataset.perm_min_matrix)
+            / (dataset.perm_max_matrix - dataset.perm_min_matrix),
+            (_indexed_tensor(dataset.perm_frac, indices) - dataset.perm_min_frac)
+            / (dataset.perm_max_frac - dataset.perm_min_frac),
+        ],
+        dim=1,
+    )
+    return states.to(device), actions.to(device), static.to(device)
 
 
 @torch.inference_mode()
@@ -200,39 +273,66 @@ def evaluate_checkpoint(model, adapter, dataset, trajectory_indices, batch_size,
     }
     scales = physical_scales(dataset, device)
 
+    started = time.perf_counter()
     for batch_start in range(0, n_trajectories, batch_size):
         batch_stop = min(batch_start + batch_size, n_trajectories)
         batch_indices = trajectory_indices[batch_start:batch_stop]
-        state = stack_field(dataset, dataset._state_at, batch_indices, device, 0)
-        static = stack_field(dataset, dataset._static_at, batch_indices, device)
+        states, actions, static = load_rollout_batch(dataset, batch_indices, device)
+        state = states[:, 0]
 
+        diverged = torch.zeros(state.shape[0], dtype=torch.bool, device=device)
         for timestep in range(n_timesteps):
-            action = stack_field(
-                dataset, dataset._action_at, batch_indices, device, timestep,
-            )
-            mask_wells(action)
             prediction = adapter.forward(
-                model, adapter.build_model_input(state, action, static),
+                model,
+                adapter.build_model_input(state, actions[:, timestep], static),
             )
-            target = stack_field(
-                dataset, dataset._state_at, batch_indices, device, timestep + 1,
-            )
+            target = states[:, timestep + 1]
+            if not torch.isfinite(target).all():
+                raise FloatingPointError(
+                    f"Non-finite target at trajectories {batch_indices}, "
+                    f"timestep={timestep}"
+                )
             step_metrics = compute_metrics(prediction, target, scales)
+            prediction_bad = ~torch.isfinite(prediction).flatten(1).all(dim=1)
+            prediction_bad |= prediction.abs().amax(dim=(1, 2, 3, 4)) > DIVERGED_PREDICTION_ABS
+            metric_bad = torch.zeros_like(prediction_bad)
             for name, values in step_metrics.items():
-                if not torch.isfinite(values).all():
-                    raise FloatingPointError(
-                        f"Non-finite {name} at trajectories {batch_indices}, "
-                        f"timestep={timestep}"
-                    )
-                metrics[name][batch_start:batch_stop, timestep] = values.cpu().numpy()
-            state = prediction
+                if name == "relative_l2_mean_deducted":
+                    # NaN here is a spatially constant target, not a failed rollout.
+                    metric_bad |= torch.isinf(values).any(dim=1)
+                else:
+                    metric_bad |= ~torch.isfinite(values).all(dim=1)
+            diverged |= prediction_bad | metric_bad
+            for name, values in step_metrics.items():
+                stored = values.clone()
+                stored[diverged] = float("nan")
+                metrics[name][batch_start:batch_stop, timestep] = stored.cpu().numpy()
+            state = torch.where(
+                diverged.view(-1, 1, 1, 1, 1),
+                torch.zeros_like(prediction),
+                prediction,
+            )
 
-        print(f"    completed {batch_stop}/{n_trajectories} trajectories", flush=True)
+        if bool(diverged.any()):
+            diverged_ids = [
+                int(batch_indices[index])
+                for index in diverged.detach().cpu().nonzero(as_tuple=False).flatten().tolist()
+            ]
+            print(f"    diverged trajectories {diverged_ids}", flush=True)
+        del states, actions, static, state, prediction, target
+        elapsed = time.perf_counter() - started
+        rate = elapsed / batch_stop
+        remaining = rate * (n_trajectories - batch_stop)
+        print(
+            f"    completed {batch_stop}/{n_trajectories} trajectories "
+            f"({elapsed:.0f}s elapsed, ~{remaining:.0f}s left)",
+            flush=True,
+        )
     return metrics
 
 
 def save_metrics(output_path, metrics, config_path, config, checkpoint_paths,
-                 seeds, trajectory_indices, data_path):
+                 seeds, trajectory_indices, data_path, n_parameters):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     n_timesteps = metrics["relative_l2"].shape[2]
     payload = dict(metrics)
@@ -248,8 +348,14 @@ def save_metrics(output_path, metrics, config_path, config, checkpoint_paths,
             "data_path": np.asarray(str(data_path)),
             "checkpoint_paths": np.asarray([str(path) for path in checkpoint_paths]),
             "model_type": np.asarray(config["model"]["type"]),
+            "n_parameters": np.asarray(n_parameters, dtype=np.int64),
             "relative_l2_definition": np.asarray(
                 "||prediction-target||_2 / ||target||_2 over spatial axes"
+            ),
+            "relative_l2_mean_deducted_definition": np.asarray(
+                "relative L2 after subtracting each field's own spatial mean "
+                "from the prediction and from the target; NaN where the target "
+                "is spatially constant"
             ),
             "rmse_normalized_definition": np.asarray(
                 "sqrt(mean((prediction-target)^2)) over spatial axes"
@@ -304,7 +410,34 @@ def parse_args(argv=None):
         choices=("ema_model", "model"),
         default="ema_model",
     )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Reuse per-seed npz files and skip configs whose metrics.npz exists.",
+    )
     return parser.parse_args(argv)
+
+
+def seed_metrics_path(output_path, seed):
+    return output_path.parent / f"seed_{seed}.npz"
+
+
+def save_seed_metrics(path, metrics, seed, checkpoint_path, n_parameters):
+    payload = {name: np.asarray(values) for name, values in metrics.items()}
+    payload["seed"] = np.asarray(seed, dtype=np.int64)
+    payload["checkpoint_path"] = np.asarray(str(checkpoint_path))
+    payload["n_parameters"] = np.asarray(n_parameters, dtype=np.int64)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(f"{path.stem}.tmp.npz")
+    np.savez_compressed(temporary_path, **payload)
+    os.replace(temporary_path, path)
+
+
+def load_seed_metrics(path):
+    with np.load(path, allow_pickle=False) as archive:
+        metrics = {name: np.asarray(archive[name]) for name in METRIC_NAMES}
+        n_parameters = int(archive["n_parameters"]) if "n_parameters" in archive else None
+    return metrics, n_parameters
 
 
 def main(argv=None):
@@ -343,6 +476,12 @@ def main(argv=None):
             details = "\n".join(f"  {path}" for path in missing)
             raise FileNotFoundError(f"Missing checkpoints:\n{details}")
 
+        output_path = output_root / output_name / "metrics.npz"
+        if args.skip_existing and output_path.is_file():
+            print(f"\n[{config_number}/{len(config_paths)}] {output_name} "
+                  f"skipped (found {output_path})")
+            continue
+
         print(f"\n[{config_number}/{len(config_paths)}] {output_name} "
               f"({config['model']['type']})")
         dataset, data_path = load_dataset(config)
@@ -360,32 +499,53 @@ def main(argv=None):
             )
             for name in METRIC_NAMES
         }
+        n_parameters = None
 
         for seed_index, (seed, checkpoint_path) in enumerate(
             zip(args.seeds, checkpoint_paths)
         ):
-            print(f"  Seed {seed}: {checkpoint_path}", flush=True)
-            model = None
-            try:
-                model, adapter = load_model(
-                    config, checkpoint_path, device, args.weight_key,
-                )
-                seed_metrics = evaluate_checkpoint(
-                    model, adapter, dataset, trajectory_indices,
-                    args.batch_size, device,
-                )
-                for name in METRIC_NAMES:
-                    config_metrics[name][seed_index] = seed_metrics[name]
-            finally:
-                del model
-                release_device_memory(device)
+            seed_path = seed_metrics_path(output_path, seed)
+            if args.skip_existing and seed_path.is_file():
+                print(f"  Seed {seed}: reusing {seed_path}", flush=True)
+                seed_metrics, seed_parameters = load_seed_metrics(seed_path)
+                if seed_parameters is not None:
+                    n_parameters = seed_parameters
+            else:
+                print(f"  Seed {seed}: {checkpoint_path}", flush=True)
+                model = None
+                try:
+                    model, adapter = load_model(
+                        config, checkpoint_path, device, args.weight_key,
+                    )
+                    n_parameters = sum(
+                        parameter.numel() for parameter in model.parameters()
+                    )
+                    seed_started = time.perf_counter()
+                    seed_metrics = evaluate_checkpoint(
+                        model, adapter, dataset, trajectory_indices,
+                        args.batch_size, device,
+                    )
+                    print(
+                        f"    seed {seed} finished in "
+                        f"{time.perf_counter() - seed_started:.0f}s",
+                        flush=True,
+                    )
+                    save_seed_metrics(
+                        seed_path, seed_metrics, seed, checkpoint_path, n_parameters,
+                    )
+                finally:
+                    del model
+                    release_device_memory(device)
+            for name in METRIC_NAMES:
+                config_metrics[name][seed_index] = seed_metrics[name]
 
-        output_path = output_root / output_name / "metrics.npz"
+        if n_parameters is None:
+            raise RuntimeError(f"{output_name}: parameter count was not recorded")
         save_metrics(
             output_path, config_metrics, config_path, config, checkpoint_paths,
-            args.seeds, trajectory_indices, data_path,
+            args.seeds, trajectory_indices, data_path, n_parameters,
         )
-        print(f"  Saved {output_path}")
+        print(f"  Saved {output_path} ({n_parameters:,} parameters)")
         del config_metrics
         del dataset
         release_device_memory(device)

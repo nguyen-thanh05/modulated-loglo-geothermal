@@ -1,0 +1,22 @@
+{
+  "trajectory_index_zero_based": 350,
+  "source_simulation_id": 351,
+  "source": "C:\\Users\\ntt\\Desktop\\RESEARCH\\master-research\\dataset_v3_hetero\\all_action_raw.npy",
+  "well_order": [
+    "P1",
+    "P2",
+    "P3",
+    "P4",
+    "P5",
+    "P6",
+    "P7",
+    "Inj1",
+    "Inj2"
+  ],
+  "rate_unit": "m^3/day (surface conditions)",
+  "rate_convention": "Positive production and injection magnitudes; zero denotes shut-in.",
+  "time_convention": "Row t is held constant on [t, t+1) weeks; no smoothing or interpolation.",
+  "n_weekly_intervals": 156,
+  "selection": "First held-out test trajectory",
+  "reproduce": "python eval/plot_well_rates.py --trajectory 350"
+}

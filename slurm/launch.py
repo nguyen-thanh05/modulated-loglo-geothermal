@@ -3,10 +3,13 @@
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,6 +22,11 @@ MODELS = {
     'ufno':              {'display': 'U-FNO', 'config': 'configs/ufno.yml'},
     'unet':              {'display': 'UNet3D', 'config': 'configs/unet.yml'},
 }
+FIVE_YEAR_MODELS = {
+    'modulated_loglo_5yr': {'display': 'Modulated LOGLO-FNO 5-year', 'config': 'configs/five_year/modulated_loglo_5yr.yml'},
+    'modulated_loglo_aux_5yr': {'display': 'Modulated LOGLO-FNO Surface 5-year', 'config': 'configs/five_year/modulated_loglo_aux_5yr.yml'},
+}
+CLI_MODELS = {**MODELS, **FIVE_YEAR_MODELS}
 
 DEFAULT_JOBS_PER_CHAIN = 4
 LOGLO_JOBS_PER_CHAIN = 4
@@ -26,6 +34,10 @@ SLURM_TEMPLATE = str(REPO_ROOT / 'slurm' / 'train.sh')
 
 
 def default_jobs_per_chain(model_key):
+    if model_key in FIVE_YEAR_MODELS:
+        with (REPO_ROOT / FIVE_YEAR_MODELS[model_key]['config']).open(encoding='utf-8') as config:
+            training = yaml.safe_load(config)['training']
+        return math.ceil(training['num_epochs'] / training['epochs_per_run'])
     if 'loglo' in model_key:
         return LOGLO_JOBS_PER_CHAIN
     return DEFAULT_JOBS_PER_CHAIN
@@ -37,9 +49,11 @@ def resolve_jobs_per_chain(model_key, jobs_per_chain):
     return default_jobs_per_chain(model_key)
 
 
-def submit_chain(config_path, seed, jobs_per_chain, dry_run=False):
+def submit_chain(config_path, seed, jobs_per_chain, dry_run=False, *, benchmark=False):
     config_name = os.path.splitext(os.path.basename(config_path))[0]
     job_name = f'{config_name}_s{seed}'
+    if benchmark:
+        job_name += '_benchmark'
 
     job_ids = []
     for i in range(jobs_per_chain):
@@ -53,6 +67,8 @@ def submit_chain(config_path, seed, jobs_per_chain, dry_run=False):
         if job_ids:
             cmd.append(f'--dependency=afterok:{job_ids[-1]}')
         cmd.append(SLURM_TEMPLATE)
+        if benchmark:
+            cmd.append('--benchmark')
 
         if dry_run:
             print(f'  [dry-run] {" ".join(cmd)}')
@@ -139,8 +155,8 @@ def interactive_mode(dry_run=False, jobs_per_chain=None):
 def cli_mode(args, dry_run=False):
     selected_models = [m.strip() for m in args.models.split(',')]
     for m in selected_models:
-        if m not in MODELS:
-            print(f"Unknown model: '{m}'. Available: {', '.join(MODELS.keys())}")
+        if m not in CLI_MODELS:
+            print(f"Unknown model: '{m}'. Available: {', '.join(CLI_MODELS.keys())}")
             sys.exit(1)
 
     seeds_map = json.loads(args.seeds)
@@ -151,15 +167,16 @@ def cli_mode(args, dry_run=False):
 
     experiments = []
     for mk in selected_models:
-        config = MODELS[mk]['config']
+        config = CLI_MODELS[mk]['config']
         if not os.path.isfile(config):
             print(f'WARNING: {config} not found, skipping.')
             continue
         for seed in seeds_per_model[mk]:
             experiments.append((mk, seed, config))
 
-    print_summary(experiments, args.jobs_per_chain)
-    submit_experiments(experiments, args.jobs_per_chain, dry_run)
+    jobs_per_chain = 1 if args.benchmark else args.jobs_per_chain
+    print_summary(experiments, jobs_per_chain)
+    submit_experiments(experiments, jobs_per_chain, dry_run, benchmark=args.benchmark)
 
 
 def print_summary(experiments, jobs_per_chain):
@@ -167,7 +184,7 @@ def print_summary(experiments, jobs_per_chain):
     total_jobs = 0
     for mk, seed, config in experiments:
         segment_count = resolve_jobs_per_chain(mk, jobs_per_chain)
-        rows.append((MODELS[mk]['display'], seed, segment_count, config))
+        rows.append((CLI_MODELS[mk]['display'], seed, segment_count, config))
         total_jobs += segment_count
 
     print(f'\n{"Model":<22} {"Seed":<12} {"Segments":<8} {"Config"}')
@@ -177,14 +194,14 @@ def print_summary(experiments, jobs_per_chain):
     print(f'\nTotal: {len(experiments)} experiments = {total_jobs} SLURM jobs\n')
 
 
-def submit_experiments(experiments, jobs_per_chain, dry_run=False):
+def submit_experiments(experiments, jobs_per_chain, dry_run=False, *, benchmark=False):
     print('Submitting...\n')
     all_job_ids = []
 
     for mk, seed, config in experiments:
-        display = MODELS[mk]['display']
+        display = CLI_MODELS[mk]['display']
         segment_count = resolve_jobs_per_chain(mk, jobs_per_chain)
-        job_ids = submit_chain(config, seed, segment_count, dry_run=dry_run)
+        job_ids = submit_chain(config, seed, segment_count, dry_run=dry_run, benchmark=benchmark)
         all_job_ids.extend(job_ids)
 
         print(f'{display} / seed{seed}:')
@@ -202,17 +219,22 @@ def main():
     parser = argparse.ArgumentParser(
         description='HPC job launcher for geothermal surrogate models')
     parser.add_argument('--models', type=str, default=None,
-                        help=f'Comma-separated model keys: {",".join(MODELS.keys())}')
+                        help=f'Comma-separated model keys: {",".join(CLI_MODELS.keys())}')
     parser.add_argument('--seeds', type=str, default=None,
                         help='JSON dict mapping model key to comma-separated seeds, '
                              'e.g. \'{"modulated_loglo":"42,123"}\'')
-    parser.add_argument('--jobs-per-chain', type=int, default=None,
-                        help='Override chained segments per experiment. '
-                             f'Default: LOGLO={LOGLO_JOBS_PER_CHAIN}, '
-                             f'others={DEFAULT_JOBS_PER_CHAIN}.')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--jobs-per-chain', type=int, default=None,
+                      help='Override the segment count. Five-year defaults come from each config.')
+    mode.add_argument('--benchmark', action='store_true',
+                      help='Submit one timing job per selected model and seed (CLI mode)')
     parser.add_argument('--dry-run', action='store_true',
                         help='Print sbatch commands without submitting')
     args = parser.parse_args()
+    if args.benchmark and args.models is None:
+        parser.error('--benchmark requires --models and --seeds')
+    if args.jobs_per_chain is not None and args.jobs_per_chain < 1:
+        parser.error('--jobs-per-chain must be positive')
 
     os.chdir(REPO_ROOT)
     (REPO_ROOT / 'logs').mkdir(exist_ok=True)

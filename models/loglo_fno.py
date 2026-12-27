@@ -232,12 +232,13 @@ class ModulatedLOGLO_FNO(nn.Module):
 class ModulatedLOGLO_FNO_Aux(ModulatedLOGLO_FNO):
     """Modulated LOGLO-FNO with a shared per-well aux readout."""
 
-    def __init__(self, aux_hidden=(128, 64), **kwargs):
+    def __init__(self, aux_hidden=(128, 64), surface_outputs=False, **kwargs):
         super().__init__(**kwargs)
         self.aux_head = WellAuxHead(
             state_channels=self.out_dim,
             static_channels=4,
             hidden=tuple(aux_hidden),
+            surface_outputs=surface_outputs,
         )
 
     def forward(self, x, action):
