@@ -1,11 +1,10 @@
 #!/bin/bash
 #SBATCH --nodes=1
-#SBATCH --gpus=nvidia_h100_80gb_hbm3_3g.40gb:1
+#SBATCH --gpus-per-node=h200:1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=96G
 #SBATCH --time=11:55:00
-#SBATCH --account=def-juliana2
 #SBATCH --output=logs/%x_%j.out
 #SBATCH --mail-user=thanh2@ualberta.ca
 #SBATCH --mail-type=ALL
@@ -49,9 +48,9 @@ export WANDB_CACHE_DIR=$SLURM_TMPDIR/wandb/cache
 export WANDB_DATA_DIR=$SLURM_TMPDIR/wandb/data
 mkdir -p "$WANDB_DIR" "$WANDB_CACHE_DIR" "$WANDB_DATA_DIR"
 
-module load python/3.11
+module load python/3.11.5
 module load cuda
-source /home/thanh2/projects/def-juliana2/thanh2/.torch/bin/activate
+source ~/.torch/bin/activate
 
 echo "Repo: $REPO_ROOT"
 echo "Config: $CONFIG | Seed: $SEED | Job: $SLURM_JOB_ID"
