@@ -6,6 +6,7 @@
 #SBATCH --mem=96G
 #SBATCH --time=11:55:00
 #SBATCH --account=def-juliana2
+#SBATCH --exclude=fc10713
 #SBATCH --output=logs/%x_%j.out
 #SBATCH --mail-user=thanh2@ualberta.ca
 #SBATCH --mail-type=ALL
@@ -29,7 +30,7 @@ mkdir -p logs checkpoints
 
 if [ -z "$CONFIG" ] || [ -z "$SEED" ]; then
     echo "ERROR: CONFIG and SEED must be set."
-    echo "Usage: sbatch --export=ALL,CONFIG=configs/modulated_loglo.yml,SEED=42 slurm/train.sh"
+    echo "Usage: sbatch --export=ALL,CONFIG=configs/modulated_loglo.yml,SEED=42 slurm/fir_train.sh"
     exit 1
 fi
 

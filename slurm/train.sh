@@ -1,4 +1,6 @@
 #!/bin/bash
+#SBATCH --partition=gpu-h200
+#SBATCH --qos=normal
 #SBATCH --nodes=1
 #SBATCH --gpus-per-node=h200:1
 #SBATCH --ntasks-per-node=1

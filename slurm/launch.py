@@ -61,7 +61,6 @@ def submit_chain(config_path, seed, jobs_per_chain, dry_run=False, *, benchmark=
             'sbatch',
             f'--job-name={job_name}',
             f'--chdir={REPO_ROOT}',
-            '--exclude=fc10713',
             f'--export=ALL,CONFIG={config_path},SEED={seed}',
         ]
         if job_ids:
