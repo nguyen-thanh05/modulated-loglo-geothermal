@@ -1,6 +1,6 @@
 data:
   format: loglo_five_year_v1
-  path: '~/rdss/p60287/Thanh/processed_dataset_loglo_5yr'
+  path: '/uhome/thanh2/rdss/p60287/Thanh/processed_dataset_loglo_5yr'
 
 model:
   type: modulated_loglo_aux_surface

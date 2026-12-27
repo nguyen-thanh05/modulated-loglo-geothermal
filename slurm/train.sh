@@ -52,7 +52,7 @@ mkdir -p "$WANDB_DIR" "$WANDB_CACHE_DIR" "$WANDB_DATA_DIR"
 
 module load python/3.11.5
 module load cuda
-source ~/.torch/bin/activate
+source /uhome/thanh2/.torch/bin/activate
 
 echo "Repo: $REPO_ROOT"
 echo "Config: $CONFIG | Seed: $SEED | Job: $SLURM_JOB_ID"
