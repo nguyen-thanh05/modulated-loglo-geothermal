@@ -7,6 +7,7 @@ from torch.utils.data import Dataset
 
 from training.constants import N_PRODUCER_WELLS, RATE_SLICE_Z, WELL_COORDS
 from training.dataset import ARDataset
+from util.five_year_normalization import load_state_bounds
 from util.five_year_schema import (
     AUX_FILE, AUX_WIDTH, GRID, INTERVALS, PACK_FORMAT, STATE_FILES, STATIC_FILES,
     SURFACE_GROUPS, VALIDATION_WEEKS, WELL_COUNT, read_array, schedule_ids, validation_schedules,
@@ -46,6 +47,9 @@ class FiveYearDataset(ARDataset):
         action = read_array(path / 'all_action.npy', (n_samples, INTERVALS, *GRID), np.float32)
         statics = [read_array(path / name, (n_samples, *GRID), np.float32) for name in STATIC_FILES]
         super().__init__(*states, action, *statics, k_max=k_max)
+        self.state_normalization = load_state_bounds(root, manifest)
+        self.state_min = self.state_normalization['min']
+        self.state_max = self.state_normalization['max']
         self.n_timesteps = action.shape[1]
         self.surface_aux = surface_aux
         if surface_aux:
@@ -60,7 +64,10 @@ class FiveYearDataset(ARDataset):
             self.aux_mean = self.aux_mean.repeat_interleave(torch.tensor(counts))
             self.aux_std = self.aux_std.repeat_interleave(torch.tensor(counts))
         if split == 'training':
-            val_schedules = validation_schedules(self.sample_ids)
+            # Reproduce the original split even if every fitting run from a schedule was removed.
+            excluded = manifest.get('training_temperature_qc', {}).get('removed_runs', [])
+            original_ids = ids + [run['sample_id'] for run in excluded]
+            val_schedules = validation_schedules(original_ids)
             if not np.array_equal(val_schedules, manifest['validation_schedules']):
                 raise ValueError(f'{root} validation schedules do not match the packed training IDs')
             val_mask = np.isin(schedule_ids(self.sample_ids), val_schedules)
@@ -70,12 +77,13 @@ class FiveYearDataset(ARDataset):
     def state_window(self, rows, steps):
         """Read one bounded window of normalized states, with channels before the grid axes."""
         fields = (self.temp_formation, self.temp_frac, self.pres_formation, self.pres_frac)
-        offsets = (self.temp_min, self.temp_min, self.pres_min, self.pres_min)
-        scales = (self._temp_range, self._temp_range, self._pres_range, self._pres_range)
         return torch.stack([
             self._to_tensor(field[rows, steps]).sub_(offset).div_(scale)
-            for field, offset, scale in zip(fields, offsets, scales)
+            for field, offset, scale in zip(fields, self.state_min, self.state_range)
         ], dim=-4)
+
+    def _state_at(self, idx, step):
+        return self.state_window(idx, step)
 
     def action_window(self, rows, steps):
         return self._to_tensor(self.action[rows, steps]).div_(self._action_range)

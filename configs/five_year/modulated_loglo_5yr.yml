@@ -28,7 +28,7 @@ training:
   warmup_steps: 3000
   cooldown_steps: 30000
   min_lr: 1.0e-4
-  epochs_per_run: 182
+  epochs_per_run: 364
 
 loss:
   use_mse: true

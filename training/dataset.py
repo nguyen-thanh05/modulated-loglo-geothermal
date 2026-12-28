@@ -51,6 +51,8 @@ class ARDataset(Dataset):
 
         self._temp_range = self.temp_max - self.temp_min
         self._pres_range = self.pres_max - self.pres_min
+        self.state_min = (self.temp_min, self.temp_min, self.pres_min, self.pres_min)
+        self.state_max = (self.temp_max, self.temp_max, self.pres_max, self.pres_max)
         self._action_range = self.action_max - self.action_min
         self._bhp_range = self.bhp_max - self.bhp_min
         self._energy_log_denom = float(np.log1p(self.energy_max))
@@ -61,6 +63,10 @@ class ARDataset(Dataset):
 
     def __len__(self):
         return self.n_trajectories
+
+    @property
+    def state_range(self):
+        return tuple(hi - lo for lo, hi in zip(self.state_min, self.state_max))
 
     def _to_tensor(self, np_array):
         return torch.from_numpy(np_array.copy())

@@ -138,13 +138,16 @@ def main(argv=None):
     checkpoint_path = (resolve_path(args.checkpoint) if args.checkpoint else
                        resolve_checkpoint_path(config, args.seed, resolve_path(args.checkpoint_root)
                                                if args.checkpoint_root else None))
-    model, adapter = load_model(config, checkpoint_path, device, args.weight_key)
+    model, adapter = load_model(
+        config, checkpoint_path, device, args.weight_key, state_normalization=dataset.state_normalization,
+    )
     metrics = evaluate(model, adapter, dataset, indices, args.batch_size, device)
     metrics.update(
         sample_ids=dataset.sample_ids[indices], trajectory_indices=np.asarray(indices),
         rollout_timesteps=np.arange(dataset.n_timesteps), target_state_indices=np.arange(1, dataset.n_timesteps + 1),
         elapsed_days=dataset.elapsed_days[1:], date_yyyymmdd=dataset.dates[1:], sr3_report_steps=dataset.report_steps[indices, 1:],
         channel_names=np.asarray(CHANNEL_NAMES), channel_units_physical=np.asarray(CHANNEL_UNITS_PHYSICAL),
+        state_normalization_min=np.asarray(dataset.state_min), state_normalization_max=np.asarray(dataset.state_max),
         model_type=np.asarray(model_type), seed=np.asarray(args.seed), data_path=np.asarray(str(data_path)),
         config_path=np.asarray(str(cfg_path)), checkpoint_path=np.asarray(str(checkpoint_path)),
         weight_key=np.asarray(args.weight_key),

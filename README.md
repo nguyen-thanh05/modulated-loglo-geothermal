@@ -106,7 +106,7 @@ python training/train.py --config configs/five_year/modulated_loglo_5yr.yml --se
 python training/train.py --config configs/five_year/modulated_loglo_aux_5yr.yml --seed 42
 ```
 
-Each training invocation runs one segment and saves a checkpoint for the next job. The configs start at 182 epochs per segment, which gives 11 jobs per model and seed at roughly the three-year optimizer-step count per job. Before submitting those chains, submit a benchmark for each model from the cluster login node.
+Each training invocation runs one segment and saves a checkpoint for the next job. The configs use up to 364 epochs per segment, which gives six jobs per model and seed. Before submitting those chains, submit a benchmark for each model from the cluster login node.
 
 ```bash
 python slurm/launch.py --models modulated_loglo_5yr,modulated_loglo_aux_5yr --seeds '{}' --benchmark

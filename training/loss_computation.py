@@ -42,11 +42,11 @@ def surface_mse_totals(prediction, target, action):
 
 
 class LossComputer:
-    def __init__(self, loss_config, *, pres_min, pres_max, surface_aux=False):
+    def __init__(self, loss_config, *, state_min, state_range, surface_aux=False):
         self.cfg = loss_config
         self.surface_aux = surface_aux
-        self.pres_min = pres_min
-        self.pres_max = pres_max
+        self.state_min = state_min
+        self.state_range = state_range
         self.mse_fn = nn.MSELoss()
         self.h1_loss_fn = H1Loss(
             d=3,
@@ -128,7 +128,7 @@ class LossComputer:
             loss_mbe = cfg.mbe_weight * compute_mbe_loss(
                 y_t, predicted_y, y_t, y_tp1,
                 action_mbe, phi_m, phi_frac,
-                pres_min=self.pres_min, pres_max=self.pres_max)
+                state_min=self.state_min, state_range=self.state_range)
             loss = loss + loss_mbe
         else:
             loss_mbe = torch.tensor(0.0, device=device)
@@ -191,7 +191,7 @@ class LossComputer:
             loss_pf = loss_pf + cfg.mbe_weight * compute_mbe_loss(
                 y_pf, pred_pf, target_t, target_pf,
                 action_mbe_pf, phi_m_pf, phi_frac_pf,
-                pres_min=self.pres_min, pres_max=self.pres_max)
+                state_min=self.state_min, state_range=self.state_range)
         if cfg.use_spectral and cfg.spectral_weight > 0:
             loss_pf_spec, _ = radial_binned_spectral_loss(
                 pred_pf, target_pf, iLow=cfg.spectral_iLow, iHigh=cfg.spectral_iHigh)

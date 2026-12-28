@@ -22,11 +22,18 @@ def _clean_state_dict(module):
     return sd
 
 
+def check_state_normalization(checkpoint, expected, path):
+    if expected is not None and checkpoint.get('state_normalization') != expected:
+        raise ValueError(f'{path} has different or missing five-year state normalization. '
+                         'Use a checkpoint trained with the current scales, or a new training run path.')
+
+
 class CheckpointManager:
-    def __init__(self, checkpoint_config, *, resume_path, device):
+    def __init__(self, checkpoint_config, *, resume_path, device, state_normalization=None):
         self.cfg = checkpoint_config
         self.resume_path = resume_path
         self.device = device
+        self.state_normalization = state_normalization
 
     @property
     def final_path(self):
@@ -46,6 +53,7 @@ class CheckpointManager:
             print(f"[RESUME] Loading checkpoint: {self.resume_path}")
             resume_ckpt = torch.load(
                 self.resume_path, map_location=self.device, weights_only=False)
+            check_state_normalization(resume_ckpt, self.state_normalization, self.resume_path)
             start_epoch = resume_ckpt['epoch'] + 1
             global_step = resume_ckpt['global_step']
             wandb_run_id = resume_ckpt.get('wandb_run_id')
@@ -132,10 +140,13 @@ class CheckpointManager:
 
     def save_final(self, *, model, ema_model):
         os.makedirs(os.path.dirname(self.cfg.final_path) or '.', exist_ok=True)
-        torch.save({
+        weights = {
             'model': model.state_dict(),
             'ema_model': ema_model.state_dict(),
-        }, self.cfg.final_path)
+        }
+        if self.state_normalization is not None:
+            weights['state_normalization'] = self.state_normalization
+        torch.save(weights, self.cfg.final_path)
 
     def remove_resume_files(self):
         for path in [self.cfg.resume_ckpt_path, self.cfg.optim_ckpt_path]:
@@ -147,14 +158,17 @@ class CheckpointManager:
                                  epoch, global_step, rng_states, wandb_run_id):
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         tmp_path = path + '.tmp'
-        torch.save({
+        weights = {
             'model': _clean_state_dict(model),
             'ema_model': _clean_state_dict(ema_model),
             'epoch': epoch,
             'global_step': global_step,
             'rng_states': rng_states,
             'wandb_run_id': wandb_run_id,
-        }, tmp_path)
+        }
+        if self.state_normalization is not None:
+            weights['state_normalization'] = self.state_normalization
+        torch.save(weights, tmp_path)
         os.replace(tmp_path, path)
         print(f"[CHECKPOINT] Weights saved: {path}  "
               f"(epoch={epoch+1}, step={global_step})")

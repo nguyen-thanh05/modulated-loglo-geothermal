@@ -21,21 +21,20 @@ def compute_mbe_rhs(action_normalized, action_max=5000.0, rho_sc=1000.0, dt=7.0)
 
 
 def compute_mbe_lhs(y_t, y_tp1, phi_m, phi_frac, *,
-                    pres_min, pres_max,
+                    state_min, state_range,
                     V=1000.0,
-                    temp_min=20.0, temp_max=185.0,
                     rho_ref=1000.11, P_ref=100.0, T_ref=25.0,
                     state_clip=(-0.5, 1.5),
                     exp_clip=(-20.0, 20.0)):
-    temp_range = temp_max - temp_min
-    pres_range = pres_max - pres_min
+    t_m_min, t_f_min, p_m_min, p_f_min = state_min
+    t_m_range, t_f_range, p_m_range, p_f_range = state_range
 
     y_t_density = y_t.clamp(*state_clip)
 
-    T_m = y_t_density[:, 0] * temp_range + temp_min
-    T_f = y_t_density[:, 1] * temp_range + temp_min
-    P_m = y_t_density[:, 2] * pres_range + pres_min
-    P_f = y_t_density[:, 3] * pres_range + pres_min
+    T_m = y_t_density[:, 0] * t_m_range + t_m_min
+    T_f = y_t_density[:, 1] * t_f_range + t_f_min
+    P_m = y_t_density[:, 2] * p_m_range + p_m_min
+    P_f = y_t_density[:, 3] * p_f_range + p_f_min
 
     exp_m = (c_f * (P_m - P_ref) - beta * (T_m - T_ref)).clamp(*exp_clip)
     exp_f = (c_f * (P_f - P_ref) - beta * (T_f - T_ref)).clamp(*exp_clip)
@@ -43,10 +42,10 @@ def compute_mbe_lhs(y_t, y_tp1, phi_m, phi_frac, *,
     rho_m = rho_ref * torch.exp(exp_m)
     rho_f = rho_ref * torch.exp(exp_f)
 
-    dP_m = (y_tp1[:, 2] - y_t[:, 2]) * pres_range
-    dP_f = (y_tp1[:, 3] - y_t[:, 3]) * pres_range
-    dT_m = (y_tp1[:, 0] - y_t[:, 0]) * temp_range
-    dT_f = (y_tp1[:, 1] - y_t[:, 1]) * temp_range
+    dP_m = (y_tp1[:, 2] - y_t[:, 2]) * p_m_range
+    dP_f = (y_tp1[:, 3] - y_t[:, 3]) * p_f_range
+    dT_m = (y_tp1[:, 0] - y_t[:, 0]) * t_m_range
+    dT_f = (y_tp1[:, 1] - y_t[:, 1]) * t_f_range
 
     accum = torch.sum(
         rho_m * phi_m * (c_t * dP_m - beta * dT_m) * V +
@@ -57,11 +56,11 @@ def compute_mbe_lhs(y_t, y_tp1, phi_m, phi_frac, *,
 
 
 def compute_mbe_penalty(y_t, y_tp1, action_normalized, phi_m, phi_frac, *,
-                        pres_min, pres_max, char_mass=1e7, huber_beta=1.0,
+                        state_min, state_range, char_mass=1e7, huber_beta=1.0,
                         reduction="mean"):
     """Return the raw Smooth L1 penalty for the normalized MBE residual."""
     lhs = compute_mbe_lhs(y_t, y_tp1, phi_m, phi_frac,
-                          pres_min=pres_min, pres_max=pres_max)
+                          state_min=state_min, state_range=state_range)
     rhs = compute_mbe_rhs(action_normalized)
     residual = (lhs - rhs) / char_mass
     return F.smooth_l1_loss(
@@ -74,11 +73,11 @@ def compute_mbe_penalty(y_t, y_tp1, action_normalized, phi_m, phi_frac, *,
 
 def compute_mbe_loss(y_t, y_tp1, target_t, target_tp1,
                      action_normalized, phi_m, phi_frac, *,
-                     pres_min, pres_max, char_mass=1e7, huber_beta=1.0):
+                     state_min, state_range, char_mass=1e7, huber_beta=1.0):
     """Penalize per-sample MBE error beyond the true transition's penalty."""
     pred_penalty = compute_mbe_penalty(
         y_t, y_tp1, action_normalized, phi_m, phi_frac,
-        pres_min=pres_min, pres_max=pres_max,
+        state_min=state_min, state_range=state_range,
         char_mass=char_mass, huber_beta=huber_beta,
         reduction="none",
     )
@@ -86,7 +85,7 @@ def compute_mbe_loss(y_t, y_tp1, target_t, target_tp1,
     with torch.no_grad():
         target_penalty = compute_mbe_penalty(
             target_t, target_tp1, action_normalized, phi_m, phi_frac,
-            pres_min=pres_min, pres_max=pres_max,
+            state_min=state_min, state_range=state_range,
             char_mass=char_mass, huber_beta=huber_beta,
             reduction="none",
         )

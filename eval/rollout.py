@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from training.checkpointing import check_state_normalization
 from training.constants import CHANNEL_NAMES, WELL_COORDS
 from training.dataset import ARDataset
 from training.model_adapters import create_adapter
@@ -130,7 +131,7 @@ def load_dataset(config):
     return dataset, data_path
 
 
-def load_model(config, checkpoint_path, device, weight_key):
+def load_model(config, checkpoint_path, device, weight_key, *, state_normalization=None):
     model_type = config["model"]["type"]
     model = create_model(config["model"], model_type)
     checkpoint = torch.load(
@@ -138,6 +139,7 @@ def load_model(config, checkpoint_path, device, weight_key):
     )
     if not isinstance(checkpoint, dict) or weight_key not in checkpoint:
         raise KeyError(f"Checkpoint has no '{weight_key}' weights: {checkpoint_path}")
+    check_state_normalization(checkpoint, state_normalization, checkpoint_path)
     state = checkpoint[weight_key]
     if "_metadata" in state:
         state = dict(state)
@@ -165,16 +167,7 @@ def mask_wells(action):
 
 
 def physical_scales(dataset, device):
-    return torch.tensor(
-        [
-            dataset._temp_range,
-            dataset._temp_range,
-            dataset._pres_range,
-            dataset._pres_range,
-        ],
-        dtype=torch.float32,
-        device=device,
-    )
+    return torch.tensor(dataset.state_range, dtype=torch.float32, device=device)
 
 
 def compute_metrics(prediction, target, scales):

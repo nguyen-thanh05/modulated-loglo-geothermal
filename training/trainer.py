@@ -1,12 +1,14 @@
 import copy
+import json
 import math
 import os
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 import torch
 
-from training.checkpointing import CheckpointManager
+from training.checkpointing import CheckpointManager, check_state_normalization
 from training.config import build_run_config
 from training.constants import WELL_COORDS
 from training.data_setup import build_data_loaders
@@ -16,6 +18,7 @@ from training.model_adapters import create_adapter, split_model_output
 from training.model_factory import create_model
 from training.physics import add_adaptive_noise
 from training.utils import get_device, set_seed, update_ema
+from util.five_year_normalization import load_state_bounds
 from util.five_year_schema import PACK_FORMAT, SURFACE_MODEL
 
 
@@ -28,6 +31,7 @@ class Trainer:
             run_config.checkpoints,
             resume_path=resume_path,
             device=self.device,
+            state_normalization=getattr(self.data.dataset, 'state_normalization', None),
         )
         self.logger = TrainingLogger(run_config)
 
@@ -51,8 +55,8 @@ class Trainer:
         self.adapter = create_adapter(model_type)
         self.loss_computer = LossComputer(
             run_config.loss,
-            pres_min=self.data.dataset.pres_min,
-            pres_max=self.data.dataset.pres_max,
+            state_min=self.data.dataset.state_min,
+            state_range=self.data.dataset.state_range,
             surface_aux=model_type == SURFACE_MODEL,
         )
 
@@ -457,9 +461,15 @@ def run_training(cfg, args, resume_path=None):
     set_seed(run_config.seed)
     print(f"Seed set to {run_config.seed}")
 
-    if os.path.isfile(run_config.checkpoints.final_path):
-        print(f"[DONE] Final model already exists at "
-              f"{run_config.checkpoints.final_path}, skipping.")
+    final_path = run_config.checkpoints.final_path
+    if os.path.isfile(final_path):
+        if run_config.data.format == PACK_FORMAT:
+            root = Path(run_config.data.path)
+            manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+            bounds = load_state_bounds(root, manifest)
+            checkpoint = torch.load(final_path, map_location='cpu', weights_only=False)
+            check_state_normalization(checkpoint, bounds, final_path)
+        print(f"[DONE] Final model already exists at {final_path}, skipping.")
         return
 
     trainer = Trainer(run_config, resume_path=resume_path)

@@ -10,6 +10,7 @@ from uuid import uuid4
 import numpy as np
 
 from training.constants import N_PRODUCER_WELLS, RATE_SLICE_Z, WELL_COORDS
+from util.five_year_normalization import STATE_NORMALIZATION_FILE, fit_state_normalization
 from util.five_year_schema import (
     AUX_FILE, AUX_WIDTH, CMG_WELLS, GRID, INTERVALS, PACK_FORMAT, STATE_FILES,
     STATIC_FILES, SURFACE_GROUPS, WELL_COUNT, read_array, schedule_ids, validation_schedules,
@@ -238,6 +239,10 @@ def pack(source, raw, output, dry_run):
         pack_rates(source / split, dest, shapes[split], completions)
     for name in ('elapsed_days.npy', 'date_yyyymmdd.npy'):
         shutil.copyfile(source / name, staging / name)
+    state_normalization = fit_state_normalization(staging / 'training', fit_rows, validation.tolist())
+    (staging / STATE_NORMALIZATION_FILE).write_text(
+        json.dumps(state_normalization, indent=2) + '\n', encoding='utf-8',
+    )
     manifest = {
         'format': PACK_FORMAT,
         'grid_order': ['K', 'I', 'J'],
