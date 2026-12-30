@@ -2,6 +2,8 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from util.five_year_schema import PACK_FORMAT
+
 
 @dataclass
 class DataConfig:
@@ -67,6 +69,7 @@ class LoggingConfig:
     watch_freq: int
     log_scalar_every: int
     run_tag: str
+    log_validation_plots: bool = True
 
 
 @dataclass
@@ -91,6 +94,7 @@ class RunConfig:
 
 
 def build_run_config(cfg, args):
+    data_format = cfg['data'].get('format', 'legacy')
     training_root = cfg['training']
     log_every = training_root['log_every']
     num_epochs = training_root['num_epochs']
@@ -102,7 +106,7 @@ def build_run_config(cfg, args):
     return RunConfig(
         raw=cfg,
         seed=args.seed,
-        data=DataConfig(path=cfg['data']['path'], format=cfg['data'].get('format', 'legacy')),
+        data=DataConfig(path=cfg['data']['path'], format=data_format),
         model=ModelConfig(raw=cfg['model']),
         training=TrainingConfig(
             batch_size=training_root['batch_size'],
@@ -150,6 +154,7 @@ def build_run_config(cfg, args):
             watch_freq=cfg['logging'].get('watch_freq', 1000),
             log_scalar_every=cfg['logging'].get('log_scalar_every', 10),
             run_tag=cfg['logging'].get('run_tag', ''),
+            log_validation_plots=cfg['logging'].get('log_validation_plots', data_format != PACK_FORMAT),
         ),
         checkpoints=CheckpointConfig(
             running_dir=running_dir,

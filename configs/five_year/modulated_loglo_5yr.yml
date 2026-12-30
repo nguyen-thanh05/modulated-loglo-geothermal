@@ -49,6 +49,7 @@ logging:
   wandb_entity: null
   watch_model: false
   log_scalar_every: 10
+  log_validation_plots: true
 
 checkpoints:
   running_dir: 'checkpoints/five_year/running/'

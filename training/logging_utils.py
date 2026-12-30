@@ -1,12 +1,14 @@
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import wandb
 
-from training.constants import CHANNEL_NAMES, WELL_COORDS
+from training.constants import CHANNEL_NAMES, N_PRODUCER_WELLS, WELL_COORDS
+from training.five_year_dataset import producer_flow
 from training.loss_computation import surface_mse_totals
 from training.model_adapters import split_model_output
 from training.physics import compute_mean_pressure_loss
-from util.five_year_schema import PACK_FORMAT
+from util.five_year_schema import PACK_FORMAT, WELL_COUNT
 
 
 class TrainingLogger:
@@ -73,7 +75,10 @@ class TrainingLogger:
     def run_validation(self, *, model, test_loader, adapter,
                        loss_computer, device, global_step):
         if self.cfg.data.format == PACK_FORMAT:
-            values = validate_five_year(model, test_loader, adapter, loss_computer, device)
+            values = validate_five_year(
+                model, test_loader, adapter, loss_computer, device,
+                plot=self.cfg.logging.log_validation_plots,
+            )
             wandb.log(values, step=global_step)
             return
         model.eval()
@@ -116,26 +121,8 @@ class TrainingLogger:
                 'Val_Loss/Aux_Energy': loss_aux_energy_val.item(),
             }
 
-            for i, ch_name in enumerate(CHANNEL_NAMES):
-                truth = val_y_tp1[0, i, 10, :, :].cpu().numpy()
-                pred_np = val_pred[0, i, 10, :, :].cpu().numpy()
-                error = pred_np - truth
-                vmax = max(abs(error.min()), abs(error.max())) or 1.0
-
-                fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-                axes[0].imshow(truth)
-                axes[0].set_title(f'True {ch_name}')
-                axes[0].axis('off')
-                axes[1].imshow(pred_np)
-                axes[1].set_title(f'Pred {ch_name}')
-                axes[1].axis('off')
-                im = axes[2].imshow(error, cmap='RdBu_r', vmin=-vmax, vmax=vmax)
-                axes[2].set_title(f'Error {ch_name}')
-                axes[2].axis('off')
-                fig.colorbar(im, ax=axes[2], fraction=0.046)
-                plt.tight_layout()
-                val_log[f'Val_Image/{ch_name}'] = wandb.Image(fig)
-                plt.close(fig)
+            if self.cfg.logging.log_validation_plots:
+                val_log.update(_field_validation_images(val_y_tp1[0], val_pred[0]))
 
             wandb.log(val_log, step=global_step)
 
@@ -161,16 +148,86 @@ class TrainingLogger:
             wandb.finish(exit_code=exit_code)
 
 
+def _field_validation_images(target, prediction, *, state_min=None, state_range=None):
+    depth = min(10, target.shape[1] - 1)
+    target = target[:, depth].cpu().numpy()
+    prediction = prediction[:, depth].cpu().numpy()
+    units = ('°C', '°C', 'kPa', 'kPa') if state_min is not None else ('',) * 4
+    if state_min is not None:
+        offset = np.asarray(state_min)[:, None, None]
+        scale = np.asarray(state_range)[:, None, None]
+        target = target * scale + offset
+        prediction = prediction * scale + offset
+
+    images = {}
+    for channel, truth, forecast, unit in zip(CHANNEL_NAMES, target, prediction, units):
+        error = forecast - truth
+        finite_error = error[np.isfinite(error)]
+        vmax = np.abs(finite_error).max(initial=0.) or 1.
+        fig, axes = plt.subplots(1, 3, figsize=(12, 3.6), layout='constrained')
+        try:
+            values = np.concatenate((truth[np.isfinite(truth)], forecast[np.isfinite(forecast)]))
+            color_limits = {'vmin': values.min(), 'vmax': values.max()} if values.size else {}
+            field_image = axes[0].imshow(truth, **color_limits)
+            axes[1].imshow(forecast, **color_limits)
+            error_image = axes[2].imshow(error, cmap='RdBu_r', vmin=-vmax, vmax=vmax)
+            for axis, title in zip(axes, (f'Simulator {channel}', f'Predicted {channel}', 'Prediction error')):
+                axis.set_title(title)
+                axis.axis('off')
+            fig.colorbar(field_image, ax=axes[:2], label=unit, shrink=.85)
+            fig.colorbar(error_image, ax=axes[2], label=unit, shrink=.85)
+            images[f'Val_Image/{channel}'] = wandb.Image(fig)
+        finally:
+            plt.close(fig)
+    return images
+
+
+def _surface_validation_image(prediction, target, flowing, dataset):
+    prediction = prediction * dataset.aux_std + dataset.aux_mean
+    target = target * dataset.aux_std + dataset.aux_mean
+    group_sizes = (WELL_COUNT, N_PRODUCER_WELLS, N_PRODUCER_WELLS)
+    groups = zip(prediction.split(group_sizes, dim=1), target.split(group_sizes, dim=1),
+                 ('Bottom-hole pressure', 'Producer surface temperature', 'Producer surface enthalpy'),
+                 ('MPa', '°C', 'kJ/kg'), (1e-3, 1., 1e-3))
+    fig, axes = plt.subplots(1, 3, figsize=(12, 3.8), layout='constrained')
+    try:
+        for index, (axis, (pred, true, title, unit, factor)) in enumerate(zip(axes, groups)):
+            valid = torch.isfinite(pred) & torch.isfinite(true)
+            if index:
+                valid &= flowing
+            axis.set(title=title, xlabel=f'Simulator ({unit})', ylabel=f'Predicted ({unit})')
+            if not valid.any():
+                axis.text(.5, .5, 'No valid well outputs', ha='center', va='center', transform=axis.transAxes)
+                continue
+            x, y = true[valid].numpy() * factor, pred[valid].numpy() * factor
+            low, high = min(x.min(), y.min()), max(x.max(), y.max())
+            padding = .04 * max(high - low, abs(high) * .01, 1e-3)
+            limits = (low - padding, high + padding)
+            axis.plot(limits, limits, color='gray', linestyle='--', linewidth=1)
+            axis.scatter(x, y, s=7, alpha=.3, color='#176f8c', edgecolors='none')
+            axis.set(xlim=limits, ylim=limits, aspect='equal')
+            rmse = np.sqrt(np.mean((x - y) ** 2))
+            axis.text(.04, .96, f'RMSE {rmse:.3g} {unit}', transform=axis.transAxes, va='top')
+        return wandb.Image(fig, caption='Validation wells. Surface quantities use flowing producers.')
+    finally:
+        plt.close(fig)
+
+
 @torch.no_grad()
-def validate_five_year(model, loader, adapter, loss_computer, device):
+def validate_five_year(model, loader, adapter, loss_computer, device, *, plot=False):
     model.eval()
     field_total = torch.zeros(4, device=device)
     aux_total = torch.zeros(3, device=device)
     aux_count = torch.zeros(3, device=device)
+    images = {}
+    aux_examples = []
     samples = 0
     for batch in loader:
         state, target, action, static, aux_target = (tensor.to(device) for tensor in batch)
         field, aux = split_model_output(adapter.forward(model, adapter.build_model_input(state, action, static)))
+        if plot and samples == 0:
+            images = _field_validation_images(target[0], field[0], state_min=loss_computer.state_min,
+                                              state_range=loss_computer.state_range)
         losses = torch.stack((loss_computer.mse_fn(field, target),
                               loss_computer.calculate_weighted_h1_loss(field, target),
                               compute_mean_pressure_loss(field, target),
@@ -181,9 +238,16 @@ def validate_five_year(model, loader, adapter, loss_computer, device):
             totals, counts = surface_mse_totals(aux, aux_target, action)
             aux_total += totals
             aux_count += counts
+            if plot:
+                aux_examples.append((aux, aux_target, producer_flow(action)))
     result = dict(zip(('MSE', 'H1', 'MeanPressure', 'L2_Rel'), (field_total / samples).tolist()))
     if loss_computer.surface_aux:
         components = aux_total / aux_count.clamp_min(1)
         result.update(zip(('Aux_BHP', 'Aux_SurfaceTemperature', 'Aux_SurfaceEnthalpy'), components.tolist()))
         result['Aux'] = components.mean().item()
-    return {f'Val_Loss/{name}': value for name, value in result.items()}
+    if aux_examples:
+        aux_prediction, aux_target, flowing = (torch.cat(values).cpu() for values in zip(*aux_examples))
+        images['Val_Image/Aux'] = _surface_validation_image(
+            aux_prediction, aux_target, flowing, loader.dataset.dataset,
+        )
+    return {**{f'Val_Loss/{name}': value for name, value in result.items()}, **images}
