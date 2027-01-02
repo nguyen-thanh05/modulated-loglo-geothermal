@@ -4,7 +4,7 @@ import torch
 import wandb
 
 from training.constants import CHANNEL_NAMES, N_PRODUCER_WELLS, WELL_COORDS
-from training.five_year_dataset import producer_flow
+from training.five_year_dataset import ROLLOUT_STEPS, producer_flow
 from training.loss_computation import surface_mse_totals
 from training.model_adapters import split_model_output
 from training.physics import compute_mean_pressure_loss
@@ -73,11 +73,11 @@ class TrainingLogger:
         wandb.log(values, step=global_step)
 
     def run_validation(self, *, model, test_loader, adapter,
-                       loss_computer, device, global_step):
+                       loss_computer, device, global_step, plot_loader=None):
         if self.cfg.data.format == PACK_FORMAT:
             values = validate_five_year(
                 model, test_loader, adapter, loss_computer, device,
-                plot=self.cfg.logging.log_validation_plots,
+                plot_loader=plot_loader,
             )
             wandb.log(values, step=global_step)
             return
@@ -148,7 +148,7 @@ class TrainingLogger:
             wandb.finish(exit_code=exit_code)
 
 
-def _field_validation_images(target, prediction, *, state_min=None, state_range=None):
+def _field_validation_images(target, prediction, *, state_min=None, state_range=None, caption=None):
     depth = min(10, target.shape[1] - 1)
     target = target[:, depth].cpu().numpy()
     prediction = prediction[:, depth].cpu().numpy()
@@ -176,7 +176,7 @@ def _field_validation_images(target, prediction, *, state_min=None, state_range=
                 axis.axis('off')
             fig.colorbar(field_image, ax=axes[:2], label=unit, shrink=.85)
             fig.colorbar(error_image, ax=axes[2], label=unit, shrink=.85)
-            images[f'Val_Image/{channel}'] = wandb.Image(fig)
+            images[f'Val_Image/{channel}'] = wandb.Image(fig, caption=caption)
         finally:
             plt.close(fig)
     return images
@@ -208,26 +208,22 @@ def _surface_validation_image(prediction, target, flowing, dataset):
             axis.set(xlim=limits, ylim=limits, aspect='equal')
             rmse = np.sqrt(np.mean((x - y) ** 2))
             axis.text(.04, .96, f'RMSE {rmse:.3g} {unit}', transform=axis.transAxes, va='top')
-        return wandb.Image(fig, caption='Validation wells. Surface quantities use flowing producers.')
+        return wandb.Image(fig, caption=f'Validation wells at t+{ROLLOUT_STEPS}. '
+                                        'Surface quantities use flowing producers.')
     finally:
         plt.close(fig)
 
 
 @torch.no_grad()
-def validate_five_year(model, loader, adapter, loss_computer, device, *, plot=False):
+def validate_five_year(model, loader, adapter, loss_computer, device, *, plot_loader=None):
     model.eval()
     field_total = torch.zeros(4, device=device)
     aux_total = torch.zeros(3, device=device)
     aux_count = torch.zeros(3, device=device)
-    images = {}
-    aux_examples = []
     samples = 0
     for batch in loader:
         state, target, action, static, aux_target = (tensor.to(device) for tensor in batch)
         field, aux = split_model_output(adapter.forward(model, adapter.build_model_input(state, action, static)))
-        if plot and samples == 0:
-            images = _field_validation_images(target[0], field[0], state_min=loss_computer.state_min,
-                                              state_range=loss_computer.state_range)
         losses = torch.stack((loss_computer.mse_fn(field, target),
                               loss_computer.calculate_weighted_h1_loss(field, target),
                               compute_mean_pressure_loss(field, target),
@@ -238,16 +234,39 @@ def validate_five_year(model, loader, adapter, loss_computer, device, *, plot=Fa
             totals, counts = surface_mse_totals(aux, aux_target, action)
             aux_total += totals
             aux_count += counts
-            if plot:
-                aux_examples.append((aux, aux_target, producer_flow(action)))
     result = dict(zip(('MSE', 'H1', 'MeanPressure', 'L2_Rel'), (field_total / samples).tolist()))
     if loss_computer.surface_aux:
         components = aux_total / aux_count.clamp_min(1)
         result.update(zip(('Aux_BHP', 'Aux_SurfaceTemperature', 'Aux_SurfaceEnthalpy'), components.tolist()))
         result['Aux'] = components.mean().item()
+    values = {f'Val_Loss/{name}': value for name, value in result.items()}
+    if plot_loader is not None:
+        values.update(_five_year_rollout_images(model, plot_loader, adapter, loss_computer, device))
+    return values
+
+
+def _five_year_rollout_images(model, loader, adapter, loss_computer, device):
+    images = {}
+    aux_examples = []
+    for index, batch in enumerate(loader):
+        if not loss_computer.surface_aux:
+            batch = (tensor[:1] for tensor in batch)
+        state, target, actions, static, aux_target = (tensor.to(device) for tensor in batch)
+        for action in actions.unbind(dim=1):
+            state, aux = split_model_output(adapter.forward(
+                model, adapter.build_model_input(state, action, static),
+            ))
+        if index == 0:
+            images = _field_validation_images(
+                target[0], state[0], state_min=loss_computer.state_min,
+                state_range=loss_computer.state_range, caption=f'Validation rollout at t+{ROLLOUT_STEPS}',
+            )
+        if aux is None:
+            break
+        aux_examples.append((aux.cpu(), aux_target.cpu(), producer_flow(actions[:, -1]).cpu()))
     if aux_examples:
-        aux_prediction, aux_target, flowing = (torch.cat(values).cpu() for values in zip(*aux_examples))
+        aux_prediction, aux_target, flowing = (torch.cat(values) for values in zip(*aux_examples))
         images['Val_Image/Aux'] = _surface_validation_image(
             aux_prediction, aux_target, flowing, loader.dataset.dataset,
         )
-    return {**{f'Val_Loss/{name}': value for name, value in result.items()}, **images}
+    return images

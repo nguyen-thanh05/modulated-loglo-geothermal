@@ -15,10 +15,17 @@ from util.five_year_schema import (
 
 
 PRODUCER_I, PRODUCER_J = zip(*WELL_COORDS[:N_PRODUCER_WELLS])
+ROLLOUT_STEPS = 4
 
 
 def producer_flow(action):
     return action[..., RATE_SLICE_Z, PRODUCER_I, PRODUCER_J] < 0
+
+
+def _pad_end(window, length):
+    if len(window) == length:
+        return window
+    return torch.cat((window, window.new_zeros((length - len(window), *window.shape[1:]))))
 
 
 class FiveYearDataset(ARDataset):
@@ -96,24 +103,28 @@ class FiveYearDataset(ARDataset):
     def __getitem__(self, idx):
         step = np.random.randint(self.n_timesteps)
         start = max(0, step - self.k_max)
-        states = self.state_window(idx, slice(start, step + 2))
-        actions = self.action_window(idx, slice(start, step + 1))
-        valid_count = step - start
-        pad = self.k_max - valid_count
-        history = states[:-2]
-        action_history = actions[:-1]
+        stop = min(step + ROLLOUT_STEPS, self.n_timesteps)
+        states = self.state_window(idx, slice(start, stop + 1))
+        actions = self.action_window(idx, slice(start, stop))
+        history_length = step - start
+        pad = self.k_max - history_length
+        history = states[:history_length]
+        action_history = actions[:history_length]
         if pad:
             history = torch.cat((states.new_zeros((pad, *states.shape[1:])), history))
             action_history = torch.cat((actions.new_zeros((pad, *actions.shape[1:])), action_history))
-        valid_k = torch.zeros(self.k_max, dtype=torch.float32)
-        valid_k[pad:] = 1
-        return (history, action_history, valid_k, states[-2], states[-1], actions[-1],
-                self._static_at(idx), self._aux_at(idx, step), self._aux_at(idx, step + 1))
+        valid_k = torch.arange(self.k_max) >= pad
+        aux_targets = torch.stack([self._aux_at(idx, week) for week in range(step + 1, stop + 1)])
+        return (history, action_history, valid_k,
+                _pad_end(states[history_length:], ROLLOUT_STEPS + 1),
+                _pad_end(actions[history_length:], ROLLOUT_STEPS),
+                self._static_at(idx), _pad_end(aux_targets, ROLLOUT_STEPS), stop - step)
 
 
 class FiveYearValidation(Dataset):
-    def __init__(self, dataset):
+    def __init__(self, dataset, *, steps=1):
         self.dataset = dataset
+        self.steps = steps
 
     def __len__(self):
         return len(self.dataset.validation_indices) * len(VALIDATION_WEEKS)
@@ -122,6 +133,9 @@ class FiveYearValidation(Dataset):
         row, week = divmod(index, len(VALIDATION_WEEKS))
         row = self.dataset.validation_indices[row]
         week = VALIDATION_WEEKS[week]
-        state, target = self.dataset.state_window(row, slice(week - 1, week + 1))
-        return (state, target, self.dataset.action_window(row, week - 1),
-                self.dataset._static_at(row), self.dataset._aux_at(row, week))
+        start = min(week - 1, self.dataset.n_timesteps - self.steps)
+        stop = start + self.steps
+        state, target = self.dataset.state_window(row, [start, stop])
+        action_steps = start if self.steps == 1 else slice(start, stop)
+        return (state, target, self.dataset.action_window(row, action_steps),
+                self.dataset._static_at(row), self.dataset._aux_at(row, stop))

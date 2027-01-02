@@ -8,7 +8,7 @@ model:
   out_dim: 4
   lifting_dim: 256
   projection_dim: 256
-  hidden_dim: 128
+  hidden_dim: 64
   n_blocks: 5
   action_channels: 6
   aux_hidden: [256, 128]
@@ -34,19 +34,19 @@ training:
 
 loss:
   use_mse: true
-  mse_weight: 3.0
+  mse_weight: 5.0
   use_h1: true
   h1_weight: 1.0
   use_mbe: true
-  mbe_weight: 3.0
+  mbe_weight: 1.0
   use_spectral: true
-  spectral_weight: 3.0
+  spectral_weight: 5.0
   spectral_iLow: 2
   spectral_iHigh: 10
   aux_weight: 0.1
   use_mean_pressure: true
-  mean_pressure_weight: 10.0
-  channel_weights: [1.0, 1.0, 2.0, 2.0]
+  mean_pressure_weight: 20.0
+  channel_weights: [1.0, 1.0, 1.0, 1.0]
 
 logging:
   writer: true

@@ -2,6 +2,7 @@ import copy
 import json
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 
@@ -13,7 +14,7 @@ from training.config import build_run_config
 from training.constants import WELL_COORDS
 from training.data_setup import build_data_loaders
 from training.logging_utils import TrainingLogger, validate_five_year
-from training.loss_computation import LossComputer
+from training.loss_computation import LossComputer, OneStepLoss
 from training.model_adapters import create_adapter, split_model_output
 from training.model_factory import create_model
 from training.physics import add_adaptive_noise
@@ -92,6 +93,7 @@ class Trainer:
 
         return lr_lambda
 
+    @torch.no_grad()
     def _maybe_update_ema(self):
         if self.global_step < self.cfg.training.warmup_steps:
             return
@@ -152,10 +154,8 @@ class Trainer:
         self.model.train()
 
         for batch_idx, batch in enumerate(self.data.train_loader):
-            one_step_loss, loss_l2_rel, loss_pf, k, k_upper = self._train_batch(batch)
+            one_step_loss, loss_l2_rel, loss_pf, k, k_upper = self._training_step(batch)
             total_loss = one_step_loss.loss + loss_pf
-
-            self._optimizer_step(total_loss)
 
             self._log_batch(
                 epoch=epoch,
@@ -186,13 +186,18 @@ class Trainer:
                   f"LossMeanP: {one_step_loss.loss_mean_pressure.item():.5f}, "
                   f"LossAux: {one_step_loss.loss_aux.item():.5f}")
 
-    def _optimizer_step(self, total_loss):
+    def _training_step(self, batch, *, pushforward_k=None):
         self.optimizer.zero_grad()
-        total_loss.backward()
+        if self.cfg.data.format == PACK_FORMAT:
+            losses = self._backward_five_year_batch(batch, pushforward_k=pushforward_k)
+        else:
+            losses = self._train_batch(batch, pushforward_k=pushforward_k)
+            (losses[0].loss + losses[2]).backward()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.cfg.training.grad_clip_norm)
         self.optimizer.step()
         self.scheduler.step()
         self._maybe_update_ema()
+        return losses
 
     def benchmark_epoch(self):
         """Measure a fresh training epoch with the longest pushforward window."""
@@ -203,21 +208,25 @@ class Trainer:
         print(f'Benchmarking {len(self.data.train_loader)} batches at k={cfg.pushforward_k_max}', flush=True)
         if self.device.type == 'cuda':
             torch.cuda.synchronize(self.device)
+            torch.cuda.reset_peak_memory_stats(self.device)
         start = perf_counter()
         for batch in self.data.train_loader:
-            one_step, _, pushforward, _, _ = self._train_batch(batch, pushforward_k=cfg.pushforward_k_max)
-            self._optimizer_step(one_step.loss + pushforward)
+            self._training_step(batch, pushforward_k=cfg.pushforward_k_max)
             self.global_step += 1
         if self.device.type == 'cuda':
             torch.cuda.synchronize(self.device)
         seconds = perf_counter() - start
         print(f'{len(self.data.train_loader)} batches in {seconds:.1f} seconds at k={cfg.pushforward_k_max}')
+        if self.device.type == 'cuda':
+            allocated = torch.cuda.max_memory_allocated(self.device) / 2**30
+            reserved = torch.cuda.max_memory_reserved(self.device) / 2**30
+            print(f'Peak training CUDA memory: {allocated:.2f} GiB allocated, {reserved:.2f} GiB reserved')
 
         budget = 10 * 3600
         if self.logger.writer and self.cfg.data.format == PACK_FORMAT:
             start = perf_counter()
             validate_five_year(self.ema_model, self.data.test_loader, self.adapter,
-                               self.loss_computer, self.device)
+                               self.loss_computer, self.device, plot_loader=self.data.validation_plot_loader)
             validation_seconds = perf_counter() - start
             print(f'Validation pass in {validation_seconds:.1f} seconds')
             # Reserve one pass for segments starting on a validation epoch.
@@ -243,6 +252,7 @@ class Trainer:
         for param in self.model.aux_head.parameters():
             param.requires_grad = enabled
 
+    @torch.no_grad()
     def _copy_aux_head_to_ema(self):
         if not self._has_aux_head():
             return
@@ -273,6 +283,95 @@ class Trainer:
         self._copy_aux_head_to_ema()
         self._aux_enabled = True
 
+    def _pushforward_depth(self, pushforward_k):
+        train_cfg = self.cfg.training
+        k_upper = min(
+            train_cfg.pushforward_k_max,
+            1 + self.global_step // train_cfg.pushforward_k_step_interval,
+        )
+        k = np.random.randint(1, k_upper + 1) if pushforward_k is None else pushforward_k
+        return k, k_upper
+
+    def _backward_five_year_batch(self, batch, *, pushforward_k):
+        history, action_history, valid_k, states, actions, static, aux_targets, lengths = batch
+        self._maybe_enable_aux()
+        k, k_upper = self._pushforward_depth(pushforward_k)
+        states, actions, static, aux_targets = (
+            tensor.to(self.device) for tensor in (states, actions, static, aux_targets)
+        )
+        y_t = states[:, 0]
+        train_cfg = self.cfg.training
+        initial = y_t
+        if torch.rand(1).item() < train_cfg.noise_probability:
+            initial = add_adaptive_noise(y_t, alpha=train_cfg.noise_alpha)
+
+        direct_loss, relative_loss = self._five_year_rollout_loss(
+            initial, y_t, states, actions, static, aux_targets, lengths,
+        )
+        # Release the direct graph before building the pushforward graph.
+        direct_loss.loss.backward()
+        direct_loss = replace(direct_loss, loss=direct_loss.loss.detach())
+
+        pushforward_loss = states.new_zeros(())
+        if train_cfg.use_pushforward and k > 0:
+            start = train_cfg.pushforward_k_max - k
+            valid = valid_k[:, start]
+            if valid.any():
+                rows = valid.nonzero(as_tuple=True)[0].to(self.device)
+                static_pf = static[rows]
+                initial_pf = self._pushforward_state(
+                    history[valid, start].to(self.device),
+                    action_history[valid, start:].to(self.device), static_pf,
+                )
+                rollout_loss, _ = self._five_year_rollout_loss(
+                    initial_pf, initial_pf, states[rows], actions[rows], static_pf,
+                    aux_targets[rows], lengths[valid],
+                )
+                rollout_loss.loss.backward()
+                pushforward_loss = rollout_loss.loss.detach()
+        return direct_loss, relative_loss, pushforward_loss, k, k_upper
+
+    def _five_year_rollout_loss(self, state, previous, states, actions, static, aux_targets, lengths):
+        indices = torch.arange(len(lengths))
+        step_losses = []
+        relative_total = states.new_zeros(())
+        for step in range(actions.shape[1]):
+            # The recurrent state holds only the rows retained at the previous step.
+            keep = lengths[indices] > step
+            indices = indices[keep]
+            count = len(indices)
+            if count == 0:
+                break
+            if count < len(state):
+                keep_device = keep.to(self.device)
+                state, previous = state[keep_device], previous[keep_device]
+            rows = indices.to(self.device)
+            action, static_step = actions[rows, step], static[rows]
+            target = states[rows, step + 1]
+            prediction, aux = split_model_output(self.adapter.forward(
+                self.model, self.adapter.build_model_input(state, action, static_step),
+            ))
+            loss = self.loss_computer.compute_one_step_loss(
+                predicted_y=prediction, y_t=states[rows, step], y_tp1=target,
+                action_t=action, static=static_step, predicted_aux=aux,
+                aux_tp1=aux_targets[rows, step], include_aux=self._aux_enabled,
+                predicted_previous=previous,
+            )
+            step_losses.append((count, loss))
+            with torch.no_grad():
+                relative_total += count * self.loss_computer.l2_relative(prediction, target)
+            state = previous = prediction
+
+        transitions = sum(count for count, _ in step_losses)
+        total_loss = sum(count * loss.loss for count, loss in step_losses) / transitions
+        with torch.no_grad():
+            components = {
+                name: sum(count * getattr(loss, name) for count, loss in step_losses) / transitions
+                for name, first in vars(step_losses[0][1]).items()
+                if name != 'loss' and first is not None
+            }
+        return OneStepLoss(loss=total_loss, **components), relative_total / transitions
+
     def _train_batch(self, batch, *, pushforward_k=None):
         (
             y_history, action_history, valid_k, y_t, y_tp1, action_t, static,
@@ -283,14 +382,8 @@ class Trainer:
         include_aux = self._aux_enabled
 
         train_cfg = self.cfg.training
-        k_upper = min(
-            train_cfg.pushforward_k_max,
-            1 + self.global_step // train_cfg.pushforward_k_step_interval,
-        )
-        k = np.random.randint(1, k_upper + 1) if pushforward_k is None else pushforward_k
-
-        if self.cfg.data.format != PACK_FORMAT:
-            self._mask_actions(action_history, action_t)
+        k, k_upper = self._pushforward_depth(pushforward_k)
+        self._mask_actions(action_history, action_t)
 
         y_history = y_history.to(self.device)
         action_history = action_history.to(self.device)
@@ -342,6 +435,19 @@ class Trainer:
             action_history[:, :, 0:2, well[0], well[1]] = 0.
             action_t[:, 0:2, well[0], well[1]] = 0.
 
+    @torch.no_grad()
+    def _pushforward_state(self, state, actions, static):
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            for action in actions.unbind(dim=1):
+                state, _ = split_model_output(self.adapter.forward(
+                    self.model, self.adapter.build_model_input(state, action, static),
+                ))
+            return state
+        finally:
+            self.model.train(was_training)
+
     def _compute_pushforward_loss(
         self, *, k, y_history, action_history, valid_k, y_t, y_tp1,
         action_t, static, aux_tp1, include_aux=True,
@@ -360,17 +466,9 @@ class Trainer:
 
         static_pf = static[pf_mask]
 
-        with torch.no_grad():
-            self.model.eval()
-            y_pf = y_history[pf_mask, start_idx]
-            for i in range(k):
-                pf_input_i = self.adapter.build_model_input(
-                    y_pf, action_history[pf_mask, start_idx + i], static_pf)
-                y_pf, _ = split_model_output(
-                    self.adapter.forward(self.model, pf_input_i))
-            self.model.train()
-
-        y_pf = y_pf.detach()
+        y_pf = self._pushforward_state(
+            y_history[pf_mask, start_idx], action_history[pf_mask, start_idx:], static_pf,
+        )
         target_pf = y_tp1[pf_mask]
 
         pred_pf, pred_pf_aux = split_model_output(
@@ -417,6 +515,7 @@ class Trainer:
                     loss_computer=self.loss_computer,
                     device=self.device,
                     global_step=self.global_step,
+                    plot_loader=self.data.validation_plot_loader,
                 )
                 self.model.train()
         else:

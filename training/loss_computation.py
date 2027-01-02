@@ -98,7 +98,7 @@ class LossComputer:
 
     def compute_one_step_loss(
         self, *, predicted_y, y_t, y_tp1, action_t, static,
-        predicted_aux=None, aux_tp1=None, include_aux=True,
+        predicted_aux=None, aux_tp1=None, include_aux=True, predicted_previous=None,
     ):
         cfg = self.cfg
         device = predicted_y.device
@@ -125,8 +125,9 @@ class LossComputer:
         if cfg.use_mbe:
             phi_m, phi_frac = extract_physical_porosity(static)
             action_mbe = build_action_for_mbe(action_t)
+            previous = y_t if predicted_previous is None else predicted_previous
             loss_mbe = cfg.mbe_weight * compute_mbe_loss(
-                y_t, predicted_y, y_t, y_tp1,
+                previous, predicted_y, y_t, y_tp1,
                 action_mbe, phi_m, phi_frac,
                 state_min=self.state_min, state_range=self.state_range)
             loss = loss + loss_mbe

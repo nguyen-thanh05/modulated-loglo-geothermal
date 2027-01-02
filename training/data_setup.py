@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 import torch
@@ -7,7 +8,7 @@ from torch.utils.data import DataLoader
 
 from training.constants import TEST_INDEX, TRAIN_INDEX
 from training.dataset import ARDataset
-from training.five_year_dataset import FiveYearDataset, FiveYearValidation
+from training.five_year_dataset import ROLLOUT_STEPS, FiveYearDataset, FiveYearValidation
 from training.utils import seed_worker
 from util.five_year_schema import PACK_FORMAT, SURFACE_MODEL
 
@@ -18,6 +19,7 @@ class DataBundle:
     train_loader: DataLoader
     test_loader: DataLoader
     loader_gen: torch.Generator
+    validation_plot_loader: Optional[DataLoader] = None
 
 
 def build_data_loaders(run_config):
@@ -33,7 +35,14 @@ def build_data_loaders(run_config):
         validation_ds = FiveYearValidation(dataset)
         print(f'Dataset: {len(train_ds)} training and {len(dataset.validation_indices)} validation '
               f'trajectories, {dataset.n_timesteps} weekly transitions')
-        return _make_loaders(run_config, dataset, train_ds, validation_ds, validation_fixed=True)
+        loaders = _make_loaders(run_config, dataset, train_ds, validation_ds, validation_fixed=True)
+        if run_config.logging.writer and run_config.logging.log_validation_plots:
+            loaders.validation_plot_loader = DataLoader(
+                FiveYearValidation(dataset, steps=ROLLOUT_STEPS),
+                batch_size=run_config.training.test_batch_size,
+                generator=torch.Generator().manual_seed(42),
+            )
+        return loaders
     if run_config.data.format != 'legacy' or run_config.model.type == SURFACE_MODEL:
         raise ValueError(f'Unsupported data format {run_config.data.format!r} for {run_config.model.type}')
 
